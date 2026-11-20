@@ -8,6 +8,9 @@ Block the shot with 3D mannequins or generate it with your own image API, annota
 
 [**▶ Open the web app**](https://miatoo.github.io/Ingbord/) · [Download](#install) · **English** · [中文](README-zh.md)
 
+The official website is https://www.aitocg.cn/ingbord/
+.
+
 </div>
 
 <img width="2752" height="1536" alt="Ingbord storyboard workspace" src="https://github.com/user-attachments/assets/2ee8e0ad-f5e9-4f7c-aecb-c2351a1c6998" />
