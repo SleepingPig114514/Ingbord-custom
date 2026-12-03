@@ -45,6 +45,28 @@ export interface AnnotationLayer {
   data: any; // 根据类型不同存储不同数据
 }
 
+// 3D 姿态场景（每个镜头独立保存/恢复：角色骨骼四元数 + 角色根变换 + 视角相机）
+export interface Pose3DSceneCharacter {
+  modelPath: string;
+  filename?: string;
+  name: string;
+  position: [number, number, number];
+  quaternion: [number, number, number, number];
+  scale: number;
+  /** 骨骼原名 → [x, y, z, w] 四元数 */
+  bones: Record<string, [number, number, number, number]>;
+}
+
+export interface Pose3DScene {
+  version: 1;
+  characters: Pose3DSceneCharacter[];
+  camera: {
+    position: [number, number, number];
+    target: [number, number, number];
+    fov: number;
+  } | null;
+}
+
 // 来源参数
 export interface SourceParams {
   // 3D Pose 来源
@@ -52,6 +74,8 @@ export interface SourceParams {
     pose: Pose;
     camera: Camera;
     renderStyle: 'wireframe'; // MVP 固定为线稿
+    /** 3D 编辑器完整场景快照（角色骨骼 + 相机），用于切换镜头/重开工程后恢复 */
+    scene?: Pose3DScene;
   };
   
   // 标注来源

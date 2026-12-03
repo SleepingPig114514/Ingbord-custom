@@ -212,7 +212,12 @@ export async function appendPoseLayer(
   posePng: string,
   size: { width: number; height: number }
 ): Promise<{ layers: DrawingLayer[]; image: string; activeLayerId: string }> {
-  const runtime = await buildInitialLayers(existing, existing?.length ? undefined : fallbackImage, size);
+  const built = await buildInitialLayers(existing, existing?.length ? undefined : fallbackImage, size);
+  // 重新生成姿态时替换上一张，而不是继续往上叠：旧版每点一次生成镜头图就多一个 pose 层
+  let runtime = built.filter((layer) => layer.role !== 'pose');
+  if (runtime.length === 0) {
+    runtime = await buildInitialLayers(undefined, undefined, size);
+  }
   const poseImg = await loadImage(posePng);
   const width = runtime[0].canvas.width;
   const height = runtime[0].canvas.height;

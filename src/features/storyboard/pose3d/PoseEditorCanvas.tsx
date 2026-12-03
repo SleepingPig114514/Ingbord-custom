@@ -12,6 +12,7 @@ import { getAssetPath } from '../../../utils/pathUtils';
 import { createId } from '../../../utils/id';
 import { applyLod0Only } from './modelLod';
 import { stripModelTextures } from './stripModelTextures';
+import type { Pose3DScene, Pose3DSceneCharacter } from '../../../types';
 
 interface PoseEditorCanvasProps {
   shotId: string;
@@ -81,6 +82,10 @@ export interface PoseEditorCanvasRef {
   /** 将当前选中角色的 Hips 根骨移动到世界原点 (0,0,0) */
   moveSelectedToOrigin: () => void;
   setModelTint: (color: string, strength: number) => void;
+  /** 捕获当前 3D 场景（角色骨骼 + 相机），无场景时返回 null */
+  captureScene: () => Pose3DScene | null;
+  /** 按快照重建场景（先清空现有角色，再按 modelPath 重新加载并恢复姿态） */
+  restoreScene: (scene: Pose3DScene) => void;
 }
 
 export const POSE_EDITOR_APPLY_SCALE = 'pose-editor-apply-scale';
@@ -393,6 +398,10 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
     const raycasterRef = useRef<THREE.Raycaster>(new THREE.Raycaster());
     const mouseRef = useRef<THREE.Vector2>(new THREE.Vector2());
     const cameraModelIdsRef = useRef<Set<string>>(new Set());
+    /** 待恢复的角色姿态（key: character id），由 loadCharacter 的 onLoaded 消费 */
+    const pendingPoseRef = useRef<Map<string, Pose3DSceneCharacter>>(new Map());
+    /** 上次写入工程的姿态序列化结果，避免每 10 秒无变化也写 store */
+    const lastSavedPoseRef = useRef<string>('');
 
     useEffect(() => {
       fetch(getAssetPath('/models/cameras/cameras.json'))
@@ -421,6 +430,7 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
     }, []);
 
     const getShot = useProjectStore((state) => state.getShot);
+    const updateShot = useProjectStore((state) => state.updateShot);
     const project = useProjectStore((state) => state.project);
     const shot = getShot(shotId);
 
@@ -526,6 +536,40 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         });
         selectedCharacterIdRef.current = null;
       }
+    };
+
+    // 移除角色（ref.removeCharacter 与 restoreScene 共用同一实现）
+    const removeCharacterInternal = (id: string) => {
+      const character = charactersRef.current.get(id);
+      if (!character || !sceneRef.current) return;
+      // 如果这是当前选中的角色，先取消选中
+      if (selectedCharacterIdRef.current === id) {
+        if (transformControlsRef.current) {
+          transformControlsRef.current.detach();
+        }
+        selectedCharacterIdRef.current = null;
+      }
+
+      // 移除 TransformControls
+      const anyControls = character.transformControls as any;
+      const objToRemove = anyControls._root || character.transformControls;
+      if (objToRemove instanceof THREE.Object3D) {
+        sceneRef.current.remove(objToRemove);
+      }
+      character.transformControls.dispose();
+      // 移除角色模型
+      sceneRef.current.remove(character.group);
+      character.group.traverse((child: THREE.Object3D) => {
+        if (child instanceof THREE.Mesh) {
+          child.geometry.dispose();
+          if (Array.isArray(child.material)) {
+            child.material.forEach((mat: THREE.Material) => mat.dispose());
+          } else {
+            child.material.dispose();
+          }
+        }
+      });
+      charactersRef.current.delete(id);
     };
 
     // 暴露方法给父组件
@@ -703,37 +747,7 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         controls.update();
       },
       removeCharacter: (id: string) => {
-        const character = charactersRef.current.get(id);
-        if (character && sceneRef.current) {
-          // 如果这是当前选中的角色，先取消选中
-          if (selectedCharacterIdRef.current === id) {
-            if (transformControlsRef.current) {
-              transformControlsRef.current.detach();
-            }
-            selectedCharacterIdRef.current = null;
-          }
-
-          // 移除 TransformControls
-          const anyControls = character.transformControls as any;
-          const objToRemove = anyControls._root || character.transformControls;
-          if (objToRemove instanceof THREE.Object3D) {
-            sceneRef.current.remove(objToRemove);
-          }
-          character.transformControls.dispose();
-          // 移除角色模型
-          sceneRef.current.remove(character.group);
-          character.group.traverse((child) => {
-            if (child instanceof THREE.Mesh) {
-              child.geometry.dispose();
-              if (Array.isArray(child.material)) {
-                child.material.forEach((mat) => mat.dispose());
-              } else {
-                child.material.dispose();
-              }
-            }
-          });
-          charactersRef.current.delete(id);
-        }
+        removeCharacterInternal(id);
       },
       applyPose: (characterId: string, poseData: any) => {
         const character = charactersRef.current.get(characterId);
@@ -983,6 +997,8 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
           });
         });
       },
+      captureScene: () => captureSceneData(),
+      restoreScene: (sceneData: Pose3DScene) => restoreSceneData(sceneData),
     }));
 
     // 监听控制面板派发的数值缩放，执行一次缩放并回写输入框
@@ -1505,6 +1521,54 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
             }
           });
 
+          // 恢复该镜头保存的姿态：按骨骼原名直接写四元数（不走 boneMap / 标准名映射）
+          const pendingPose = pendingPoseRef.current.get(id);
+          if (pendingPose) {
+            pendingPoseRef.current.delete(id);
+            try {
+              character.position.set(
+                pendingPose.position[0],
+                pendingPose.position[1],
+                pendingPose.position[2]
+              );
+              character.quaternion.set(
+                pendingPose.quaternion[0],
+                pendingPose.quaternion[1],
+                pendingPose.quaternion[2],
+                pendingPose.quaternion[3]
+              );
+              character.scale.setScalar(pendingPose.scale);
+              character.updateMatrixWorld(true);
+              const poseBones = pendingPose.bones || {};
+              const posed = new Set<string>();
+              const skelsForPose: THREE.Skeleton[] = skeletonsList.length > 0
+                ? skeletonsList
+                : (skeleton ? [skeleton as THREE.Skeleton] : []);
+              // 必须遍历 skeleton.bones 而不是只 traverse 场景图：多 LOD 模型的骨骼可能挂在独立节点上，
+              // 只改图里的骨骼会让 capture 读到未恢复的那一份
+              skelsForPose.forEach((s) => {
+                s.bones.forEach((b: THREE.Bone) => {
+                  const q = poseBones[b.name];
+                  if (!q) return;
+                  b.quaternion.set(q[0], q[1], q[2], q[3]);
+                  posed.add(b.name);
+                });
+                s.bones.forEach((b: THREE.Bone) => b.updateMatrixWorld(true));
+                s.update();
+              });
+              // 兜底：图里有、但不在 skeleton.bones 列表里的骨骼
+              character.traverse((obj: THREE.Object3D) => {
+                if (!(obj as THREE.Bone).isBone) return;
+                if (posed.has(obj.name)) return;
+                const q = poseBones[obj.name];
+                if (q) obj.quaternion.set(q[0], q[1], q[2], q[3]);
+              });
+              character.updateMatrixWorld(true);
+            } catch (err) {
+              console.warn('应用已保存的 3D 姿态失败', err);
+            }
+          }
+
           // 下一帧再选中并附加控制轴，确保角色已在场景中且矩阵已更新，拖拽才能生效
           requestAnimationFrame(() => {
             doSelectCharacter(id);
@@ -1576,6 +1640,84 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         loader.load(path, (gltf) => onLoaded(gltf.scene.clone()));
       }
       return id;
+    };
+
+    /** 捕获当前 three 场景为可序列化快照（角色根变换 + 每根骨骼四元数 + 相机） */
+    const captureSceneData = (): Pose3DScene | null => {
+      if (!sceneRef.current) return null;
+      const characters: Pose3DSceneCharacter[] = [];
+      charactersRef.current.forEach((c) => {
+        const bones: Record<string, [number, number, number, number]> = {};
+        const sks = c.skeletons && c.skeletons.length > 0 ? c.skeletons : (c.skeleton ? [c.skeleton] : []);
+        for (const skel of sks) {
+          for (const bone of skel.bones) {
+            bones[bone.name] = [
+              bone.quaternion.x,
+              bone.quaternion.y,
+              bone.quaternion.z,
+              bone.quaternion.w,
+            ];
+          }
+        }
+        const segments = c.modelPath.split('/');
+        characters.push({
+          modelPath: c.modelPath,
+          filename: segments[segments.length - 1] || undefined,
+          name: c.name,
+          position: [c.group.position.x, c.group.position.y, c.group.position.z],
+          quaternion: [
+            c.group.quaternion.x,
+            c.group.quaternion.y,
+            c.group.quaternion.z,
+            c.group.quaternion.w,
+          ],
+          scale: c.group.scale.x,
+          bones,
+        });
+      });
+
+      const cam = cameraRef.current;
+      const controls = controlsRef.current;
+      const camera = cam && controls
+        ? {
+            position: [cam.position.x, cam.position.y, cam.position.z] as [number, number, number],
+            target: [controls.target.x, controls.target.y, controls.target.z] as [number, number, number],
+            fov: cam.fov,
+          }
+        : null;
+
+      return { version: 1, characters, camera };
+    };
+
+    /** 用快照重建场景：先清空角色，再按 modelPath 逐个加载并把待恢复姿态挂到 pendingPoseRef */
+    const restoreSceneData = (sceneData: Pose3DScene) => {
+      if (!sceneData) return;
+      Array.from(charactersRef.current.keys()).forEach((id) => removeCharacterInternal(id));
+      pendingPoseRef.current.clear();
+
+      (sceneData.characters || []).forEach((entry) => {
+        if (!entry?.modelPath) return;
+        const id = loadCharacter(entry.modelPath, entry.filename);
+        if (id) pendingPoseRef.current.set(id, entry);
+      });
+
+      const cam = cameraRef.current;
+      const controls = controlsRef.current;
+      if (sceneData.camera && cam && controls) {
+        cam.position.set(
+          sceneData.camera.position[0],
+          sceneData.camera.position[1],
+          sceneData.camera.position[2]
+        );
+        controls.target.set(
+          sceneData.camera.target[0],
+          sceneData.camera.target[1],
+          sceneData.camera.target[2]
+        );
+        cam.fov = sceneData.camera.fov;
+        cam.updateProjectionMatrix();
+        controls.update();
+      }
     };
 
     useEffect(() => {
@@ -1653,6 +1795,16 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
       const gridHelper = new THREE.GridHelper(10, 10);
       gridHelperRef.current = gridHelper;
       scene.add(gridHelper);
+
+      // 该镜头之前保存过 3D 场景 → 重建角色并恢复姿态（必须在 animate 之前，角色随首帧就位）
+      try {
+        const savedScene = (initialShot as any)?.sourceParams?.pose3d?.scene as Pose3DScene | undefined;
+        if (savedScene && Array.isArray(savedScene.characters)) {
+          restoreSceneData(savedScene);
+        }
+      } catch (err) {
+        console.warn('恢复 3D 姿态失败', err);
+      }
 
       // 渲染循环
       const animate = () => {
@@ -1745,7 +1897,10 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
           }
         });
 
-        renderer.render(scene, camera);
+        // 视图被隐藏（切到分镜板等）时跳过绘制，避免后台白烧 GPU
+        if (containerRef.current && containerRef.current.clientWidth > 0) {
+          renderer.render(scene, camera);
+        }
       };
       animate();
 
@@ -1994,6 +2149,27 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
 
       // 清理函数
       return () => {
+        // 销毁前先捕获当前姿态写回「旧 shot」（此时场景和角色都还在）
+        try {
+          const sceneData = captureSceneData();
+          const pendingLoading = pendingPoseRef.current.size > 0;
+          if (sceneData && !(sceneData.characters.length === 0 && pendingLoading)) {
+            const store = useProjectStore.getState();
+            const oldShot = store.getShot(shotId) as any;
+            if (oldShot) {
+              const prevSource = oldShot.sourceParams || {};
+              store.updateShot(shotId, {
+                sourceParams: {
+                  ...prevSource,
+                  pose3d: { ...(prevSource.pose3d || {}), scene: sceneData },
+                },
+              } as any);
+            }
+          }
+        } catch (err) {
+          console.warn('保存 3D 姿态失败', err);
+        }
+
         renderer.domElement.removeEventListener('click', handleCanvasClick);
         window.removeEventListener('resize', handleResize);
         if (resizeObserver) {
@@ -2096,6 +2272,40 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
       if (!s) return;
       applyCameraForShot(cameraRef.current, controlsRef.current, s);
     }, [shot?.framing, shot?.cameraAngle]);
+
+    // 3D 姿态自动保存：每 10 秒比对一次 + 页面隐藏时保存；写 store 失败不影响渲染
+    useEffect(() => {
+      lastSavedPoseRef.current = '';
+      const persist = () => {
+        try {
+          const sceneData = captureSceneData();
+          if (!sceneData) return;
+          // 角色仍在异步加载（或加载失败）时不要用空场景覆盖已存数据
+          if (sceneData.characters.length === 0 && pendingPoseRef.current.size > 0) return;
+          const serialized = JSON.stringify(sceneData);
+          if (serialized === lastSavedPoseRef.current) return;
+          const store = useProjectStore.getState();
+          const current = store.getShot(shotId) as any;
+          if (!current) return;
+          const prevSource = current.sourceParams || {};
+          store.updateShot(shotId, {
+            sourceParams: {
+              ...prevSource,
+              pose3d: { ...(prevSource.pose3d || {}), scene: sceneData },
+            },
+          } as any);
+          lastSavedPoseRef.current = serialized;
+        } catch (err) {
+          console.warn('自动保存 3D 姿态失败', err);
+        }
+      };
+      const timer = window.setInterval(persist, 10000);
+      window.addEventListener('pagehide', persist);
+      return () => {
+        window.clearInterval(timer);
+        window.removeEventListener('pagehide', persist);
+      };
+    }, [shotId]);
 
     return (
       <div ref={wrapperRef} className="w-full h-full relative min-h-0 min-w-0 overflow-hidden touch-none">

@@ -10,12 +10,8 @@ export function MainWorkspace() {
   const viewMode = useUIStore((state) => state.viewMode);
   const tablet = useTabletLayout();
 
-  const renderView = () => {
+  const renderOtherView = () => {
     switch (viewMode) {
-      case 'board':
-        return <BoardView />;
-      case 'pose3d':
-        return <Pose3DView />;
       case 'annotation':
         return <AnnotationView />;
       case 'aigenerate':
@@ -33,14 +29,18 @@ export function MainWorkspace() {
           <ViewModeSelector />
         </div>
       )}
-      
+
       {/* 当前视图内容：min-h-0 使 3D 等视图高度随当前可视区域适配 */}
       <div className="flex-1 flex flex-col overflow-hidden min-h-0">
-        {renderView()}
+        {/* 3D 姿态常驻挂载：切走只隐藏不卸载，否则 Three.js 场景被销毁后姿态与机位会丢 */}
+        <div
+          className="flex-1 min-h-0 overflow-hidden"
+          style={{ display: viewMode === 'pose3d' ? 'flex' : 'none', flexDirection: 'column' }}
+        >
+          <Pose3DView />
+        </div>
+        {viewMode !== 'pose3d' && renderOtherView()}
       </div>
     </div>
   );
 }
-
-
-

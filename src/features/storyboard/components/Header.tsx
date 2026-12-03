@@ -112,6 +112,20 @@ export function Header({
     }
   };
 
+  const [saveNotice, setSaveNotice] = useState<{ text: string; kind: 'ok' | 'warn' | 'error' } | null>(null);
+  const saveNoticeTimer = useRef<number | null>(null);
+  const showSaveNotice = (text: string, kind: 'ok' | 'warn' | 'error') => {
+    setSaveNotice({ text, kind });
+    if (saveNoticeTimer.current) window.clearTimeout(saveNoticeTimer.current);
+    saveNoticeTimer.current = window.setTimeout(() => setSaveNotice(null), 4200);
+  };
+  useEffect(
+    () => () => {
+      if (saveNoticeTimer.current) window.clearTimeout(saveNoticeTimer.current);
+    },
+    []
+  );
+
   const handleNewProject = async () => {
     if (
       !window.confirm(
@@ -129,11 +143,30 @@ export function Header({
     const current = useProjectStore.getState().project;
     if (!current) return;
     try {
-      await (saveAs ? exportProjectToLocalFile(current) : saveProjectToBoundFile(current));
-    } catch {
-      alert(t('header.projectSaveFailed'));
+      const savedPath = await (saveAs ? exportProjectToLocalFile(current) : saveProjectToBoundFile(current));
+      if (savedPath) {
+        showSaveNotice(`已保存：${savedPath}`, 'ok');
+      } else {
+        showSaveNotice('保存未完成：没有拿到保存路径（浏览器环境会改为直接下载）', 'warn');
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      showSaveNotice(`${t('header.projectSaveFailed')}：${message}`, 'error');
     }
   };
+
+  const saveNoticeNode = saveNotice
+    ? createPortal(
+        <div
+          role="status"
+          className="fixed top-3 left-1/2 -translate-x-1/2 z-[10060] max-w-[80vw] truncate px-3 py-1.5 border-2 border-black dark:border-white bg-white dark:bg-gray-900 text-xs font-semibold shadow-[2px_2px_0_0_rgba(0,0,0,0.6)] pointer-events-none"
+          style={{ color: saveNotice.kind === 'error' ? '#b91c1c' : saveNotice.kind === 'warn' ? '#b45309' : undefined }}
+        >
+          {saveNotice.text}
+        </div>,
+        document.body
+      )
+    : null;
 
   if (tablet) {
     return (
@@ -278,6 +311,7 @@ export function Header({
           </>
         )}
         {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
+        {saveNoticeNode}
       </>
     );
   }
@@ -375,6 +409,7 @@ export function Header({
         <ShortcutsModal onClose={() => setShowShortcuts(false)} />
       )}
     </header>
+    {saveNoticeNode}
     </>
   );
 }
