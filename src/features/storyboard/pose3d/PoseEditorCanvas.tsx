@@ -12,7 +12,7 @@ import { getAssetPath } from '../../../utils/pathUtils';
 import { createId } from '../../../utils/id';
 import { applyLod0Only } from './modelLod';
 import { stripModelTextures } from './stripModelTextures';
-import type { Pose3DScene, Pose3DSceneCharacter } from '../../../types';
+import type { Pose3DScene, Pose3DSceneCharacter, Pose3DSceneObject } from '../../../types';
 
 interface PoseEditorCanvasProps {
   shotId: string;
@@ -51,6 +51,8 @@ export interface SceneObject {
   id: string;
   group: THREE.Object3D;
   name: string;
+  /** 加载时的模型路径，撤销/快照按它重建 */
+  modelPath: string;
   transformControls: TransformControls;
 }
 
@@ -90,6 +92,61 @@ export interface PoseEditorCanvasRef {
 
 export const POSE_EDITOR_APPLY_SCALE = 'pose-editor-apply-scale';
 export const POSE_EDITOR_SCALE_APPLIED = 'pose-editor-scale-applied';
+
+/** 视角（fov）可调范围：需与 CameraControls 滑块一致 */
+const FOV_MIN = 5;
+const FOV_MAX = 170;
+const FOV_DEFAULT = 50;
+
+/** 从快照/镜头参数里取 fov：优先 scene.camera.fov，其次 camera.fov，缺省 50，并夹到 5-170 */
+function resolveFov(source: any): number {
+  const pose3d = source?.sourceParams?.pose3d ?? source?.pose3d ?? source;
+  const raw = pose3d?.scene?.camera?.fov ?? pose3d?.camera?.fov;
+  const n = Number(raw);
+  if (raw === undefined || raw === null || !Number.isFinite(n)) return FOV_DEFAULT;
+  return Math.min(FOV_MAX, Math.max(FOV_MIN, n));
+}
+
+/** 相机倾斜（roll）范围，单位度：需与 CameraControls 滑块一致。
+ *  ±180 是硬边界：180 时画面上下颠倒（预期行为），不能再大——超出就绕回同一朝向，读数会骗人。 */
+const ROLL_MIN = -180;
+const ROLL_MAX = 180;
+const ROLL_DEFAULT = 0;
+
+function clampRoll(value: number): number {
+  if (!Number.isFinite(value)) return ROLL_DEFAULT;
+  return Math.min(ROLL_MAX, Math.max(ROLL_MIN, value));
+}
+
+/** 从镜头参数里取 roll：优先 scene.camera.roll（撤销写的是它），其次 camera.roll，缺省 0，并夹到 ±180 */
+function resolveRoll(source: any): number {
+  const pose3d = source?.sourceParams?.pose3d ?? source?.pose3d ?? source;
+  const raw = pose3d?.scene?.camera?.roll ?? pose3d?.camera?.roll;
+  if (raw === undefined || raw === null) return ROLL_DEFAULT;
+  return clampRoll(Number(raw));
+}
+
+/**
+ * 倾斜（roll）只作用于渲染画面：把相机绕「自身视线轴（局部 Z）」转 roll 度。
+ *
+ * 这叫法等价于「地面整体倾斜」——相机位置、朝向参考系、控制器内部状态全都不变，
+ * 变的只是最后这一帧画到屏幕上的方向。所以 OrbitControls 的拖动数学与无倾斜时逐位一致，
+ * 不会出现「开着倾斜越拖越歪」。
+ *
+ * 为什么必须每帧设：本函数在 controls.update() **之后**调用，而 update() 内部会 lookAt(target)
+ * 重算相机朝向（四元数被整个覆盖），上一帧设的倾斜不保留；因此顺序是
+ * 「update() → applyRenderRoll() → render」，反过来设了也等于白设。
+ * 只在 lookAt 之后绕相机局部 Z 轴再转一次（rotateZ），不碰 position / target / spherical，控制器下一帧照常按原样工作。
+ */
+function applyRenderRoll(camera: THREE.PerspectiveCamera, rollDeg: number) {
+  const rollRad = (rollDeg || 0) * Math.PI / 180;
+  if (Math.abs(rollRad) < 1e-9) return;
+  // 必须用局部轴「叠加」，不能给 rotation.z 赋值：
+  // lookAt() 算出的欧拉分解在俯仰不为 0 时自带非零 z 分量（实测俯仰 37° 时为 64.39°），
+  // 直接赋值等于把它替换掉而不是叠加 → 实际滚转变成 roll − lookAtEulerZ（20 − 64 = −44°）。
+  // rotateZ 绕相机自身 Z 轴（视线轴）后乘，与 lookAt 得到的姿态无关，任何俯仰都精确加 roll。
+  camera.rotateZ(rollRad);
+}
 
 // 确保 TransformControls 在场景中（新版 three 可能用 _root，旧版直接是 Object3D）
 function addTransformControlsToScene(scene: THREE.Scene, controls: TransformControls) {
@@ -344,6 +401,48 @@ function createIKForCharacter(
 }
 
 /**
+ * 把快照里的骨骼完整变换写回单根骨骼。
+ * 有 boneTransforms 时按 position/quaternion/scale 全量写；旧快照没有该字段时退回只写四元数。
+ * @returns 是否写入了任何字段
+ */
+function applySnapshotBone(bone: THREE.Bone, entry: Pose3DSceneCharacter): boolean {
+  const t = entry.boneTransforms?.[bone.name];
+  if (t) {
+    bone.position.set(t.p[0], t.p[1], t.p[2]);
+    bone.quaternion.set(t.q[0], t.q[1], t.q[2], t.q[3]);
+    bone.scale.set(t.s[0], t.s[1], t.s[2]);
+    return true;
+  }
+  const q = entry.bones?.[bone.name];
+  if (q) {
+    bone.quaternion.set(q[0], q[1], q[2], q[3]);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 把快照里的 IK 控制点位置写回角色。
+ * targets/root/head 存的都是相对角色 group 的局部坐标（控制点由 group.add 挂在 group 下），
+ * 所以直接 set 到 .position；任一字段缺失都跳过，不抛错。
+ */
+function applySnapshotIk(entry: Pose3DSceneCharacter, char: Character): void {
+  const ik = entry.ik;
+  if (!ik) return;
+  const targets = char.ikTargets as unknown as Record<string, THREE.Mesh | undefined> | undefined;
+  if (ik.targets && targets) {
+    for (const key of Object.keys(ik.targets)) {
+      const mesh = targets[key];
+      const p = ik.targets[key];
+      if (mesh && p) mesh.position.set(p[0], p[1], p[2]);
+    }
+  }
+  if (ik.root && char.rootTarget) char.rootTarget.position.set(ik.root[0], ik.root[1], ik.root[2]);
+  if (ik.head && char.headRing) char.headRing.position.set(ik.head[0], ik.head[1], ik.head[2]);
+}
+
+
+/**
  * 按 adult-male.glb 的父子关系重挂骨骼，且不改变任何骨骼的世界位置（重挂后重算 local 使 world 不变）
  * @param alreadyReparented 若传入，则跳过已在此 Set 中的骨骼（多 skeleton 共享同一批 bone 时只 reparent 一次）
  */
@@ -402,6 +501,52 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
     const pendingPoseRef = useRef<Map<string, Pose3DSceneCharacter>>(new Map());
     /** 上次写入工程的姿态序列化结果，避免每 10 秒无变化也写 store */
     const lastSavedPoseRef = useRef<string>('');
+    /** 3D 姿态撤销 / 重做栈（快照 = captureSceneData 结果） */
+    const undoStackRef = useRef<Pose3DScene[]>([]);
+    const redoStackRef = useRef<Pose3DScene[]>([]);
+    const MAX_POSE_UNDO = 30;
+    /** 供跨 effect 的事件 handler 调用的 pushPoseUndo（每帧指向最新闭包） */
+    const pushPoseUndoRef = useRef<() => void>(() => {});
+    /** 上一条压栈快照的序列化结果：与栈顶完全相同时跳过（空点击 / 无变化的 start 不产生撤销步） */
+    const lastPushKeyRef = useRef<string>('');
+    /** 视角拖拽：本段拖拽是否已压过撤销栈（一段拖拽只记一步） */
+    const fovUndoPushedRef = useRef(false);
+    /** 倾斜（roll）拖拽：同上，一段拖拽只记一步 */
+    const rollUndoPushedRef = useRef(false);
+    /** 当前模型染色（颜色 + 强度），captureSceneData 采集、恢复时套回；null = 从未染色 */
+    const tintRef = useRef<{ color: string; strength: number } | null>(null);
+    /** 染色连续改动（滑杆拖动）只压一步撤销：record 时间戳 + 间隔内跳过 */
+    const lastTintUndoAtRef = useRef(0);
+    /** 相机倾斜（度）；渲染循环里每帧在 controls.update() 之后叠加到相机局部 Z 轴（只影响画面，不碰相机与控制器） */
+    const rollRef = useRef<number>(0);
+    /** 待恢复的道具变换（key: objectId），由 loadObject 的 onLoaded 消费 */
+    const pendingObjectRef = useRef<Map<string, { position: [number, number, number]; quaternion: [number, number, number, number]; scale: [number, number, number] }>>(new Map());
+
+    /** 把当前场景压入撤销栈（真正改状态之前调用；与栈顶完全相同时跳过） */
+    const pushPoseUndo = () => {
+      const snap = captureSceneData();
+      if (!snap) return;
+      let key = '';
+      try {
+        key = JSON.stringify(snap);
+      } catch {
+        key = '';
+      }
+      // 与撤销栈顶完全相同 → 撤销后画面不会有任何变化，跳过（空点击 / 无位移的 start 不占撤销步）
+      const top = undoStackRef.current[undoStackRef.current.length - 1];
+      if (key && top) {
+        try {
+          if (JSON.stringify(top) === key) return;
+        } catch {
+          // 序列化失败就不做去重
+        }
+      }
+      undoStackRef.current.push(snap);
+      if (undoStackRef.current.length > MAX_POSE_UNDO) undoStackRef.current.shift();
+      redoStackRef.current.length = 0;
+      lastPushKeyRef.current = key;
+    };
+    pushPoseUndoRef.current = pushPoseUndo;
 
     useEffect(() => {
       fetch(getAssetPath('/models/cameras/cameras.json'))
@@ -460,6 +605,7 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
       }
 
       controls.target.set(0, 1.6, 0);
+      // 倾斜不碰相机与控制器：这里只做原生 update()，画面倾斜由渲染循环每帧施加
       controls.update();
       camera.updateProjectionMatrix();
     }
@@ -584,7 +730,9 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         const camera = cameraRef.current;
 
         if (controlsRef.current) {
+          // 出图也要带倾斜（否则导出与预览不一致）：先按原生流程 update()，再在渲染前施加画面倾斜
           controlsRef.current.update();
+          applyRenderRoll(camera, rollRef.current);
         }
 
         const hidden: THREE.Object3D[] = [];
@@ -680,34 +828,19 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
       },
       getCharacters: () => Array.from(charactersRef.current.values()),
       addCharacter: (modelPath: string, filename?: string) => {
+        // 角色异步加载：压栈必须在发起加载之前（此刻场景里还没有这个角色）
+        pushPoseUndo();
         return loadCharacter(modelPath, filename);
       },
       getObjects: () => Array.from(objectsRef.current.values()),
       addObject: (modelPath: string, objectId?: string) => {
+        // 道具同样异步加载，压栈在调用前
+        pushPoseUndo();
         return loadObject(modelPath, objectId);
       },
       removeObject: (id: string) => {
-        const obj = objectsRef.current.get(id);
-        if (obj && sceneRef.current) {
-          if (selectedObjectIdRef.current === id) {
-            obj.transformControls.detach();
-            transformControlsRef.current = null;
-            selectedObjectIdRef.current = null;
-          }
-          const tcAny = obj.transformControls as any;
-          const tcRoot = tcAny._root ?? obj.transformControls;
-          if (tcRoot instanceof THREE.Object3D) sceneRef.current.remove(tcRoot);
-          obj.transformControls.dispose();
-          sceneRef.current.remove(obj.group);
-          obj.group.traverse((child) => {
-            if (child instanceof THREE.Mesh) {
-              child.geometry.dispose();
-              if (Array.isArray(child.material)) child.material.forEach((m) => m.dispose());
-              else child.material.dispose();
-            }
-          });
-          objectsRef.current.delete(id);
-        }
+        pushPoseUndo();
+        removeObjectInternal(id);
       },
       selectObject: (id: string | null) => doSelectObject(id),
       getSelectedObjectId: () => selectedObjectIdRef.current,
@@ -716,6 +849,8 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         const camera = cameraRef.current;
         const controls = controlsRef.current;
         if (!obj || !camera || !controls) return;
+        // 相机被整体搬走 → 压栈记下搬之前的位置
+        pushPoseUndo();
         const cameraIds = cameraModelIdsRef.current;
         objectsRef.current.forEach((o) => {
           if (cameraIds.has(o.id)) o.group.visible = false;
@@ -734,6 +869,8 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
       applyCameraPositionPreset: (objectId: string, preset: { position: [number, number, number]; target: [number, number, number] }) => {
         const obj = objectsRef.current.get(objectId);
         if (!obj) return;
+        // 只改了摄像机的位姿，但仍要和其它操作共用一条撤销队列
+        pushPoseUndo();
         obj.group.position.set(preset.position[0], preset.position[1], preset.position[2]);
         obj.group.lookAt(preset.target[0], preset.target[1], preset.target[2]);
         obj.group.updateMatrixWorld(true);
@@ -742,11 +879,15 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         const camera = cameraRef.current;
         const controls = controlsRef.current;
         if (!camera || !controls) return;
+        pushPoseUndo();
         camera.position.set(position[0], position[1], position[2]);
         controls.target.set(target[0], target[1], target[2]);
         controls.update();
       },
       removeCharacter: (id: string) => {
+        // 只有真的删到角色才压栈（id 不存在时不留空撤销步）
+        if (!charactersRef.current.has(id)) return;
+        pushPoseUndo();
         removeCharacterInternal(id);
       },
       applyPose: (characterId: string, poseData: any) => {
@@ -794,6 +935,9 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         if ((!poseData.state?.skeleton && !poseData.state?.handSkeleton) || !character.boneMap) {
           return { applied: false, messageKey: 'pose3d.noPoseData' };
         }
+
+        // 记录应用前的场景状态（撤销点），再改骨骼
+        pushPoseUndo();
 
         const applyBoneData = (
           boneData: { rotation?: { x?: number; y?: number; z?: number }; position?: { x?: number; y?: number; z?: number }; quaternion?: number[] },
@@ -921,6 +1065,7 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         if (id == null || !sceneRef.current) return;
         const character = charactersRef.current.get(id);
         if (!character) return;
+        pushPoseUndo();
         const s = Math.max(0.01, Math.min(100, Number(scale)));
         const list = character.skeletons ?? (character.skeleton ? [character.skeleton] : []);
         const scaledHips = new Set<THREE.Bone>();
@@ -959,6 +1104,7 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         if (id == null || !sceneRef.current) return;
         const character = charactersRef.current.get(id);
         if (!character?.rootBone) return;
+        pushPoseUndo();
         const rootBone = character.rootBone;
         const list = character.skeletons ?? (character.skeleton ? [character.skeleton] : []);
         const parent = rootBone.parent;
@@ -978,24 +1124,23 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         }
       },
       setModelTint: (hex: string, strength: number) => {
-        const selectedId = selectedCharacterIdRef.current;
-        const selected = selectedId ? charactersRef.current.get(selectedId) : undefined;
-        const targets = selected ? [selected] : Array.from(charactersRef.current.values());
-        const tint = new THREE.Color(hex);
-        const amount = Math.min(1, Math.max(0, strength));
-        targets.forEach((char) => {
-          char.group.traverse((child) => {
-            if (!(child instanceof THREE.Mesh) || child.userData.gizmo) return;
-            const materials = Array.isArray(child.material) ? child.material : [child.material];
-            materials.forEach((mat) => {
-              if (!('color' in mat) || !(mat as THREE.MeshStandardMaterial).color?.isColor) return;
-              const colored = mat as THREE.MeshStandardMaterial;
-              const stored = mat.userData as { baseColor?: THREE.Color };
-              if (!stored.baseColor) stored.baseColor = colored.color.clone();
-              colored.color.copy(stored.baseColor).lerp(tint, amount);
-            });
-          });
-        });
+        // 强度滑杆是连续拖动：800ms 内的连续调色只占一步撤销（颜色选择器一次 change 各占一步）
+        const now = Date.now();
+        if (now - lastTintUndoAtRef.current > 800) {
+          pushPoseUndo();
+          lastTintUndoAtRef.current = now;
+        }
+        setModelTintInternal(hex, strength);
+        // 写回 shot：pose3d.tint 与 pose3d.scene.tint 两处（scene 不存在则不造）
+        const store = useProjectStore.getState();
+        const sid = shotRef.current?.id || shotId;
+        const current: any = store.getShot(sid);
+        if (!current) return;
+        const prevSource = current.sourceParams || {};
+        const prevPose = prevSource.pose3d || {};
+        const nextPose: any = { ...prevPose, tint: { color: hex, strength } };
+        if (prevPose.scene) nextPose.scene = { ...prevPose.scene, tint: { color: hex, strength } };
+        store.updateShot(sid, { sourceParams: { ...prevSource, pose3d: nextPose } } as any, { history: 'skip' });
       },
       captureScene: () => captureSceneData(),
       restoreScene: (sceneData: Pose3DScene) => restoreSceneData(sceneData),
@@ -1013,6 +1158,7 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         if (id == null) return;
         const character = charactersRef.current.get(id);
         if (!character) return;
+        pushPoseUndoRef.current();
         const s = Math.max(0.01, Math.min(100, scale));
         const list = character.skeletons ?? (character.skeleton ? [character.skeleton] : []);
         const scaledHips = new Set<THREE.Bone>();
@@ -1051,6 +1197,66 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
       window.addEventListener(POSE_EDITOR_APPLY_SCALE, handler);
       return () => window.removeEventListener(POSE_EDITOR_APPLY_SCALE, handler);
     }, []);
+
+    // 监听控制面板派发的视角（fov）变化：只改相机，不写盘（写盘由 CameraControls 负责，避免双写）
+    useEffect(() => {
+      const handler = (event: Event) => {
+        const detail = (event as CustomEvent).detail || {};
+        if (!detail.shotId || detail.shotId !== shotId) return;
+        const fov = resolveFov({ pose3d: { camera: { fov: detail.fov } } });
+        const camera = cameraRef.current;
+        if (!camera) return;
+        // 视角与姿态同一个栈。注意：拖动中 commit:false 已经把相机改过，松手时再取快照只会记下新值
+        // （实测：拖到 130 松手压栈的快照 fov=130，Ctrl+Z 撤销无效），所以在这段改动的第一帧压一次
+        // （此时相机还是旧 fov），整段拖拽只记一步；复位这类一步到位的改动松手时相机仍是旧值，就在松手时压。
+        const willChange = Math.abs(camera.fov - fov) > 1e-3;
+        if (detail.commit === true) {
+          if (willChange && !fovUndoPushedRef.current) pushPoseUndoRef.current();
+          fovUndoPushedRef.current = false;
+        } else if (willChange && !fovUndoPushedRef.current) {
+          fovUndoPushedRef.current = true;
+          pushPoseUndoRef.current();
+        }
+        camera.fov = fov;
+        camera.updateProjectionMatrix();
+        if (rendererRef.current && sceneRef.current) {
+          // fov 变了要立刻重画；画面倾斜在渲染前补一次（roll 与 fov 无关，但要与 rollRef 同步）
+          applyRenderRoll(camera, rollRef.current);
+          rendererRef.current.render(sceneRef.current, camera);
+        }
+      };
+      window.addEventListener('pose3d:fov', handler);
+      return () => window.removeEventListener('pose3d:fov', handler);
+    }, [shotId]);
+
+    // 监听控制面板派发的倾斜（roll，度）：与姿态同一个撤销栈，拖动中只改 ref
+    useEffect(() => {
+      const handler = (event: Event) => {
+        const detail = (event as CustomEvent).detail || {};
+        if (!detail.shotId || detail.shotId !== shotId) return;
+        const raw = Number(detail.roll);
+        if (!Number.isFinite(raw)) return;
+        const next = clampRoll(raw);
+        const willChange = Math.abs(rollRef.current - next) > 1e-3;
+        // 与 fov 同样的顺序问题：拖动中 commit:false 已经改过 ref，松手再压栈只会记下新值，
+        // 所以在这段拖动的第一帧压（ref 还是旧值），一步到位的复位在 commit:true 时压。
+        if (detail.commit === true) {
+          if (willChange && !rollUndoPushedRef.current) pushPoseUndoRef.current();
+          rollUndoPushedRef.current = false;
+        } else if (willChange && !rollUndoPushedRef.current) {
+          rollUndoPushedRef.current = true;
+          pushPoseUndoRef.current();
+        }
+        rollRef.current = next;
+        // 倾斜只影响画面：不 update()、不动相机与控制器，直接按新 roll 重画一帧
+        applyRenderRollNow();
+        if (rendererRef.current && sceneRef.current && cameraRef.current) {
+          rendererRef.current.render(sceneRef.current, cameraRef.current);
+        }
+      };
+      window.addEventListener('pose3d:roll', handler);
+      return () => window.removeEventListener('pose3d:roll', handler);
+    }, [shotId]);
 
     // 计算安全框样式（根据项目画幅比例），保证完整显示在容器内
     const safeFrameStyle = useMemo(() => {
@@ -1097,6 +1303,73 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
 
       return style;
     }, [project?.aspectRatio, containerSize]);
+
+    /** 把一个角色（不含 gizmo）的材质颜色向 tint 混合；baseColor 存 userData 以便可反复叠加 */
+    const applyTintToCharacter = (char: Character, hex: string, strength: number) => {
+      const tint = new THREE.Color(hex);
+      const amount = Math.min(1, Math.max(0, strength));
+      char.group.traverse((child: THREE.Object3D) => {
+        if (!(child instanceof THREE.Mesh) || child.userData.gizmo) return;
+        const materials = Array.isArray(child.material) ? child.material : [child.material];
+        materials.forEach((mat: THREE.Material) => {
+          if (!('color' in mat) || !(mat as THREE.MeshStandardMaterial).color?.isColor) return;
+          const colored = mat as THREE.MeshStandardMaterial;
+          const stored = mat.userData as { baseColor?: THREE.Color };
+          if (!stored.baseColor) stored.baseColor = colored.color.clone();
+          colored.color.copy(stored.baseColor).lerp(tint, amount);
+        });
+      });
+    };
+
+    /** 按当前选择套用染色：有选中只染选中的，没选中染全部 */
+    const applyTintToTargets = (hex: string, strength: number) => {
+      const selectedId = selectedCharacterIdRef.current;
+      const selected = selectedId ? charactersRef.current.get(selectedId) : undefined;
+      const targets = selected ? [selected] : Array.from(charactersRef.current.values());
+      targets.forEach((char) => applyTintToCharacter(char, hex, strength));
+    };
+
+    /** 恢复快照里的染色：tint 是场景级的，套到所有角色 */
+    const restoreTint = (tint: { color: string; strength: number }) => {
+      tintRef.current = { color: tint.color, strength: tint.strength };
+      charactersRef.current.forEach((char) => applyTintToCharacter(char, tint.color, tint.strength));
+    };
+
+    /** 快照里没有 tint（未染色 / 旧快照）→ 把材质还原成原始 baseColor */
+    const clearTint = () => {
+      if (!tintRef.current) return;
+      tintRef.current = null;
+      charactersRef.current.forEach((char) => {
+        char.group.traverse((child: THREE.Object3D) => {
+          if (!(child instanceof THREE.Mesh) || child.userData.gizmo) return;
+          const materials = Array.isArray(child.material) ? child.material : [child.material];
+          materials.forEach((mat: THREE.Material) => {
+            if (!('color' in mat) || !(mat as THREE.MeshStandardMaterial).color?.isColor) return;
+            const colored = mat as THREE.MeshStandardMaterial;
+            const stored = mat.userData as { baseColor?: THREE.Color };
+            if (stored.baseColor) colored.color.copy(stored.baseColor);
+          });
+        });
+      });
+    };
+
+    /** 内部设置染色：只改材质与 tintRef，不压栈、不写盘（供恢复快照 / 公开方法共用） */
+    const setModelTintInternal = (hex: string, strength: number) => {
+      tintRef.current = { color: hex, strength };
+      applyTintToTargets(hex, strength);
+    };
+
+
+    /**
+     * 把 rollRef 施加到画面（在相机局部 Z 轴上叠加滚转）。只影响渲染，不碰相机位姿与控制器，
+     * 所以调用时机随意：在任何一次 render() 之前调即可，不需要与控制器的 update() 排序。
+     */
+    const applyRenderRollNow = () => {
+      const cam = cameraRef.current;
+      if (!cam) return;
+      applyRenderRoll(cam, rollRef.current);
+    };
+
 
     // 加载角色模型（支持 .glb / .gltf / .fbx，filename 用于 blob URL 时提供扩展名）
     const loadCharacter = (path: string, filename?: string): string => {
@@ -1435,6 +1708,8 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
               } else charData.skeletons?.forEach((s) => s.update()) ?? charData.skeleton?.update();
             }
             if (event.value) {
+              // 拖拽开始前先记撤销点（记录的是拖拽前的场景）
+              pushPoseUndo();
               console.log('🎯 开始拖拽');
             } else {
               const pos = obj?.position ? obj.position.toArray() : charData.group.position.toArray();
@@ -1539,7 +1814,8 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
               );
               character.scale.setScalar(pendingPose.scale);
               character.updateMatrixWorld(true);
-              const poseBones = pendingPose.bones || {};
+              // 先恢复 IK 控制点（局部坐标），再套骨骼，最后解一次 IK
+              applySnapshotIk(pendingPose, charData);
               const posed = new Set<string>();
               const skelsForPose: THREE.Skeleton[] = skeletonsList.length > 0
                 ? skeletonsList
@@ -1548,10 +1824,7 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
               // 只改图里的骨骼会让 capture 读到未恢复的那一份
               skelsForPose.forEach((s) => {
                 s.bones.forEach((b: THREE.Bone) => {
-                  const q = poseBones[b.name];
-                  if (!q) return;
-                  b.quaternion.set(q[0], q[1], q[2], q[3]);
-                  posed.add(b.name);
+                  if (applySnapshotBone(b, pendingPose)) posed.add(b.name);
                 });
                 s.bones.forEach((b: THREE.Bone) => b.updateMatrixWorld(true));
                 s.update();
@@ -1560,13 +1833,25 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
               character.traverse((obj: THREE.Object3D) => {
                 if (!(obj as THREE.Bone).isBone) return;
                 if (posed.has(obj.name)) return;
-                const q = poseBones[obj.name];
-                if (q) obj.quaternion.set(q[0], q[1], q[2], q[3]);
+                applySnapshotBone(obj as THREE.Bone, pendingPose);
               });
               character.updateMatrixWorld(true);
+              if (charData.ikSolver) {
+                try {
+                  charData.ikSolver.update();
+                  character.updateMatrixWorld(true);
+                } catch (err) {
+                  console.warn('恢复姿态时 IK 求解器更新失败（忽略）', err);
+                }
+              }
             } catch (err) {
               console.warn('应用已保存的 3D 姿态失败', err);
             }
+          }
+
+          // 染色是「场景级」的：新加载的角色要补上当前染色（切镜头 / 撤销重建后颜色不丢）
+          if (tintRef.current && tintRef.current.strength > 0) {
+            applyTintToCharacter(charData, tintRef.current.color, tintRef.current.strength);
           }
 
           // 下一帧再选中并附加控制轴，确保角色已在场景中且矩阵已更新，拖拽才能生效
@@ -1620,15 +1905,31 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         stripModelTextures(group);
         applyLod0Only(group);
         group.position.set(0, 0, 0);
+        // 撤销 / 重建时按 objectId 预挂的变换：加载完成后套回（道具位置不丢）
+        const pendingXform = pendingObjectRef.current.get(id);
+        if (pendingXform) {
+          pendingObjectRef.current.delete(id);
+          group.position.set(pendingXform.position[0], pendingXform.position[1], pendingXform.position[2]);
+          group.quaternion.set(
+            pendingXform.quaternion[0],
+            pendingXform.quaternion[1],
+            pendingXform.quaternion[2],
+            pendingXform.quaternion[3]
+          );
+          group.scale.set(pendingXform.scale[0], pendingXform.scale[1], pendingXform.scale[2]);
+          group.updateMatrixWorld(true);
+        }
         sceneRef.current.add(group);
         const tc = new TransformControls(cameraRef.current, rendererRef.current.domElement);
         tc.setMode('translate');
         tc.setSpace('world');
         tc.addEventListener('dragging-changed', (event: any) => {
           if (controlsRef.current) controlsRef.current.enabled = !event.value;
+          // 拖动开始 = 改位置之前，压一次撤销点（一段拖拽只记一步）
+          if (event.value) pushPoseUndoRef.current();
         });
         addTransformControlsToScene(sceneRef.current, tc);
-        objectsRef.current.set(id, { id, group, name, transformControls: tc });
+        objectsRef.current.set(id, { id, group, name, modelPath: path, transformControls: tc });
         doSelectObject(id);
       };
 
@@ -1642,12 +1943,13 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
       return id;
     };
 
-    /** 捕获当前 three 场景为可序列化快照（角色根变换 + 每根骨骼四元数 + 相机） */
+    /** 捕获当前 three 场景为可序列化快照（角色根变换 + 每根骨骼完整变换 + IK 目标点 + 相机） */
     const captureSceneData = (): Pose3DScene | null => {
       if (!sceneRef.current) return null;
       const characters: Pose3DSceneCharacter[] = [];
       charactersRef.current.forEach((c) => {
         const bones: Record<string, [number, number, number, number]> = {};
+        const boneTransforms: NonNullable<Pose3DSceneCharacter['boneTransforms']> = {};
         const sks = c.skeletons && c.skeletons.length > 0 ? c.skeletons : (c.skeleton ? [c.skeleton] : []);
         for (const skel of sks) {
           for (const bone of skel.bones) {
@@ -1657,7 +1959,32 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
               bone.quaternion.z,
               bone.quaternion.w,
             ];
+            // 位移/缩放也一并记录：TransformControls 的 translate/scale 模式改的是 position/scale，
+            // 只存四元数时这两类操作撤销不回来。同名骨骼以最后遍历到的一套为准（与 bones 一致）。
+            boneTransforms[bone.name] = {
+              p: [bone.position.x, bone.position.y, bone.position.z],
+              q: [bone.quaternion.x, bone.quaternion.y, bone.quaternion.z, bone.quaternion.w],
+              s: [bone.scale.x, bone.scale.y, bone.scale.z],
+            };
           }
+        }
+        // IK 目标点 / 根目标 / 头环都是 group 的子节点，position 本身就是相对 group 的局部坐标
+        // （createIKForCharacter 里用 group.worldToLocal 后 group.add(mesh)），
+        // 因此直接读 .position 即可；再走一次 worldToLocal 会多减一次 group 变换，故不用。
+        const ik: NonNullable<Pose3DSceneCharacter['ik']> = {};
+        if (c.ikTargets) {
+          const targets: Record<string, [number, number, number]> = {};
+          for (const [key, mesh] of Object.entries(c.ikTargets)) {
+            if (!mesh) continue;
+            targets[key] = [mesh.position.x, mesh.position.y, mesh.position.z];
+          }
+          if (Object.keys(targets).length > 0) ik.targets = targets;
+        }
+        if (c.rootTarget) {
+          ik.root = [c.rootTarget.position.x, c.rootTarget.position.y, c.rootTarget.position.z];
+        }
+        if (c.headRing) {
+          ik.head = [c.headRing.position.x, c.headRing.position.y, c.headRing.position.z];
         }
         const segments = c.modelPath.split('/');
         characters.push({
@@ -1673,6 +2000,8 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
           ],
           scale: c.group.scale.x,
           bones,
+          boneTransforms,
+          ...(ik.targets || ik.root || ik.head ? { ik } : {}),
         });
       });
 
@@ -1683,15 +2012,107 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
             position: [cam.position.x, cam.position.y, cam.position.z] as [number, number, number],
             target: [controls.target.x, controls.target.y, controls.target.z] as [number, number, number],
             fov: cam.fov,
+            roll: rollRef.current,
           }
         : null;
 
-      return { version: 1, characters, camera };
+      // 道具：总是输出数组（空数组也要写），否则「加道具 → 撤销」会因为 objects===undefined
+      // 被当成旧工程而不敢清空对象，撤销就失效了
+      const objects: Pose3DSceneObject[] = [];
+      objectsRef.current.forEach((o) => {
+        objects.push({
+          objectId: o.id,
+          modelPath: o.modelPath,
+          name: o.name,
+          position: [o.group.position.x, o.group.position.y, o.group.position.z],
+          quaternion: [
+            o.group.quaternion.x,
+            o.group.quaternion.y,
+            o.group.quaternion.z,
+            o.group.quaternion.w,
+          ],
+          scale: [o.group.scale.x, o.group.scale.y, o.group.scale.z],
+        });
+      });
+
+      return {
+        version: 1,
+        characters,
+        camera,
+        objects,
+        ...(tintRef.current ? { tint: { ...tintRef.current } } : {}),
+      };
+    };
+
+    /** 移除道具（public removeObject 与快照重建共用；本身不压栈） */
+    const removeObjectInternal = (id: string) => {
+      const obj = objectsRef.current.get(id);
+      if (!obj || !sceneRef.current) return;
+      if (selectedObjectIdRef.current === id) {
+        obj.transformControls.detach();
+        transformControlsRef.current = null;
+        selectedObjectIdRef.current = null;
+      }
+      const tcAny = obj.transformControls as any;
+      const tcRoot = tcAny._root ?? obj.transformControls;
+      if (tcRoot instanceof THREE.Object3D) sceneRef.current.remove(tcRoot);
+      obj.transformControls.dispose();
+      sceneRef.current.remove(obj.group);
+      obj.group.traverse((child: THREE.Object3D) => {
+        if (child instanceof THREE.Mesh) {
+          child.geometry.dispose();
+          if (Array.isArray(child.material)) child.material.forEach((m: THREE.Material) => m.dispose());
+          else child.material.dispose();
+        }
+      });
+      objectsRef.current.delete(id);
+    };
+
+    /**
+     * 按快照恢复道具。
+     * - snapObjects 为 undefined（旧工程）→ 完全不动现有对象
+     * - objectId + modelPath 集合一致 → 只套变换（不重载模型）
+     * - 集合不同 → 清空后按 modelPath 重新加载，变换挂在 pendingObjectRef 上
+     */
+    const applyObjectSnapshot = (snapObjects?: Pose3DSceneObject[]) => {
+      if (!Array.isArray(snapObjects)) return;
+      const currentIds = Array.from(objectsRef.current.keys());
+      const sameSet = currentIds.length === snapObjects.length
+        && snapObjects.every((o) => {
+          const cur = objectsRef.current.get(o.objectId);
+          return !!cur && cur.modelPath === o.modelPath;
+        });
+      if (sameSet) {
+        snapObjects.forEach((o) => {
+          const cur = objectsRef.current.get(o.objectId);
+          if (!cur) return;
+          cur.group.position.set(o.position[0], o.position[1], o.position[2]);
+          cur.group.quaternion.set(o.quaternion[0], o.quaternion[1], o.quaternion[2], o.quaternion[3]);
+          cur.group.scale.set(o.scale[0], o.scale[1], o.scale[2]);
+          cur.group.updateMatrixWorld(true);
+        });
+        return;
+      }
+      Array.from(objectsRef.current.keys()).forEach((id) => removeObjectInternal(id));
+      pendingObjectRef.current.clear();
+      snapObjects.forEach((o) => {
+        if (!o?.modelPath) return;
+        pendingObjectRef.current.set(o.objectId, {
+          position: o.position,
+          quaternion: o.quaternion,
+          scale: o.scale,
+        });
+        loadObject(o.modelPath, o.objectId);
+      });
     };
 
     /** 用快照重建场景：先清空角色，再按 modelPath 逐个加载并把待恢复姿态挂到 pendingPoseRef */
     const restoreSceneData = (sceneData: Pose3DScene) => {
       if (!sceneData) return;
+      // 染色先落到 tintRef：角色是异步加载的，onLoaded 里要按它补色
+      if (sceneData.tint) {
+        restoreTint(sceneData.tint);
+      }
       Array.from(charactersRef.current.keys()).forEach((id) => removeCharacterInternal(id));
       pendingPoseRef.current.clear();
 
@@ -1700,6 +2121,8 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         const id = loadCharacter(entry.modelPath, entry.filename);
         if (id) pendingPoseRef.current.set(id, entry);
       });
+
+      applyObjectSnapshot(sceneData.objects);
 
       const cam = cameraRef.current;
       const controls = controlsRef.current;
@@ -1716,9 +2139,177 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         );
         cam.fov = sceneData.camera.fov;
         cam.updateProjectionMatrix();
+        // roll 只改画面：update() 之后叠加局部轴滚转才有意义（update 会 lookAt 覆盖朝向）
+        if (typeof sceneData.camera.roll === 'number') {
+          rollRef.current = clampRoll(sceneData.camera.roll);
+        }
         controls.update();
+        applyRenderRoll(cam, rollRef.current);
       }
     };
+
+    /** 把快照写回当前 shot（不产生分镜历史） */
+    const persistPoseScene = (scene: Pose3DScene) => {
+      const store = useProjectStore.getState();
+      const sid = shotRef.current?.id || shotId;
+      const current = store.getShot(sid) as any;
+      if (!current) return;
+      const prevSource = current.sourceParams || {};
+      const prevPose = prevSource.pose3d || {};
+      const nextPose: any = { ...prevPose, scene };
+      // tint 与 scene 同步：撤销回到未染色时，pose3d.tint 也要跟着清掉
+      if (scene.tint) nextPose.tint = scene.tint;
+      else delete nextPose.tint;
+      // roll 同理：撤销/重做写的是 scene.camera.roll，pose3d.camera.roll 必须跟着走，
+      // 否则下次挂载按 camera.roll 读会把撤销掉的倾斜又读回来
+      if (scene.camera && typeof scene.camera.roll === 'number') {
+        nextPose.camera = { ...(prevPose.camera || {}), roll: clampRoll(scene.camera.roll) };
+      }
+      store.updateShot(sid, {
+        sourceParams: {
+          ...prevSource,
+          pose3d: nextPose,
+        },
+      } as any, { history: 'skip' });
+      lastSavedPoseRef.current = JSON.stringify(scene);
+    };
+
+    /**
+     * 应用一个姿态快照。
+     * 角色数量与模型一致时走快速路径（直接套用 group 变换 + 骨骼四元数，不重载模型）；
+     * 否则整场景按 modelPath 重建。两条路径最后都恢复相机。
+     */
+    const applySnapshot = (snap: Pose3DScene) => {
+      // 染色先落 ref（异步重载的角色在 onLoaded 里补色）；快照没有 tint = 回到未染色
+      if (snap.tint) restoreTint(snap.tint);
+      else clearTint();
+      const current = captureSceneData();
+      const snapChars = snap.characters || [];
+      const sameLayout = !!current
+        && current.characters.length === snapChars.length
+        && current.characters.every((c, i) => c.modelPath === snapChars[i]?.modelPath);
+
+      if (sameLayout && current) {
+        const ids = Array.from(charactersRef.current.keys());
+        snapChars.forEach((entry, index) => {
+          const char = charactersRef.current.get(ids[index]);
+          if (!char) return;
+          char.group.position.set(entry.position[0], entry.position[1], entry.position[2]);
+          char.group.quaternion.set(entry.quaternion[0], entry.quaternion[1], entry.quaternion[2], entry.quaternion[3]);
+          char.group.scale.setScalar(entry.scale);
+          char.group.updateMatrixWorld(true);
+          // 先恢复 IK 控制点位置：IK 求解按目标点的世界坐标工作，目标点必须先就位
+          applySnapshotIk(entry, char);
+          const sks = char.skeletons && char.skeletons.length > 0
+            ? char.skeletons
+            : (char.skeleton ? [char.skeleton] : []);
+          for (const skel of sks) {
+            for (const bone of skel.bones) {
+              applySnapshotBone(bone, entry);
+            }
+            skel.update();
+          }
+          char.group.updateMatrixWorld(true);
+          // 目标点与骨骼都回位后再解一次 IK，让链上骨骼收敛到目标点（目标点已按快照落位，故与快照姿态一致）
+          if (char.ikSolver) {
+            try {
+              char.ikSolver.update();
+              char.group.updateMatrixWorld(true);
+            } catch (err) {
+              console.warn('IK 求解器更新失败（忽略）', err);
+            }
+          }
+          char.group.traverse((child: THREE.Object3D) => {
+            if (child instanceof THREE.SkinnedMesh && child.skeleton) {
+              child.skeleton.update();
+            }
+          });
+          char.group.updateMatrixWorld(true);
+        });
+        // 道具与角色同一批快照：这一步负责「加的道具撤掉 / 挪的位置回原位」
+        applyObjectSnapshot(snap.objects);
+        if (rendererRef.current && sceneRef.current && cameraRef.current) {
+          rendererRef.current.render(sceneRef.current, cameraRef.current);
+        }
+      } else {
+        restoreSceneData(snap);
+      }
+
+      const cam = cameraRef.current;
+      const controls = controlsRef.current;
+      if (snap.camera && typeof snap.camera.roll === 'number') {
+        rollRef.current = clampRoll(snap.camera.roll);
+      }
+      if (snap.camera && cam && controls) {
+        cam.position.set(snap.camera.position[0], snap.camera.position[1], snap.camera.position[2]);
+        controls.target.set(snap.camera.target[0], snap.camera.target[1], snap.camera.target[2]);
+        cam.fov = snap.camera.fov;
+        cam.updateProjectionMatrix();
+        // 撤销后的倾斜同样只改画面：先原生 update()，再施加 roll
+        controls.update();
+        applyRenderRoll(cam, rollRef.current);
+      } else {
+        applyRenderRollNow();
+      }
+    };
+
+    const doPoseUndo = () => {
+      if (undoStackRef.current.length === 0) return false;
+      const snap = undoStackRef.current.pop()!;
+      const cur = captureSceneData();
+      if (cur) {
+        redoStackRef.current.push(cur);
+        if (redoStackRef.current.length > MAX_POSE_UNDO) redoStackRef.current.shift();
+      }
+      applySnapshot(snap);
+      const scene = captureSceneData();
+      if (scene) persistPoseScene(scene);
+      return true;
+    };
+
+    const doPoseRedo = () => {
+      if (redoStackRef.current.length === 0) return false;
+      const snap = redoStackRef.current.pop()!;
+      const cur = captureSceneData();
+      if (cur) {
+        undoStackRef.current.push(cur);
+        if (undoStackRef.current.length > MAX_POSE_UNDO) undoStackRef.current.shift();
+      }
+      applySnapshot(snap);
+      const scene = captureSceneData();
+      if (scene) persistPoseScene(scene);
+      return true;
+    };
+
+    // 3D 视图内的 Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y（捕获级，先于画布自身的冒泡监听）
+    useEffect(() => {
+      /** 会吃掉字符输入的输入框类型：只有这些需要让浏览器自己的撤销生效 */
+      const TEXT_INPUT_TYPES = new Set(['text', 'search', 'number', 'password', 'email', 'url', 'tel']);
+      const handler = (e: KeyboardEvent) => {
+        if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+        const key = (e.key || '').toLowerCase();
+        if (key !== 'z' && key !== 'y') return;
+        const el = containerRef.current;
+        if (!el || el.offsetParent === null) return;
+        const target = e.target as HTMLElement | null;
+        if (target) {
+          const tag = target.tagName;
+          // 多行文本与可编辑区域：交给浏览器
+          if (tag === 'TEXTAREA' || target.isContentEditable) return;
+          // 单行输入：只有文本类才让路；range/color/checkbox/radio/button 等仍归 3D 撤销
+          if (tag === 'INPUT') {
+            const type = ((target as HTMLInputElement).type || 'text').toLowerCase();
+            if (TEXT_INPUT_TYPES.has(type)) return;
+          }
+        }
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (key === 'y' || (key === 'z' && e.shiftKey)) doPoseRedo();
+        else doPoseUndo();
+      };
+      window.addEventListener('keydown', handler, true);
+      return () => window.removeEventListener('keydown', handler, true);
+    }, []);
 
     useEffect(() => {
       if (!containerRef.current) return;
@@ -1763,14 +2354,74 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
       // 初始化控制器（放在渲染器创建之后，避免 renderer 为空导致错误）
       controls = new OrbitControls(camera, renderer.domElement);
       controls.target.set(0, 1.6, 0);
-      controls.enableDamping = true;
-      controls.dampingFactor = 0.05;
+      // 关阻尼：松手立刻停，不再有惯性滑行（阻尼开着时 update() 会继续推相机，撤销点和读数都不干净）
+      controls.enableDamping = false;
       controlsRef.current = controls;
+
+      // 左键旋转由本组件接管（见下方「左键旋转接管」段）：先把控制器自带的左键旋转关掉。
+      // 右键平移 / 滚轮缩放保持原生不动（enablePan / enableZoom 一律不碰）。
+      // 新版 three（0.182）把这两个方法从 rotateLeft/rotateUp 改名为 _rotateLeft/_rotateUp，两个名字都认；
+      // 都找不到就回退原生并警告一次 —— 绝不能静默让左键拖不动。
+      const anyControls = controls as any;
+      const rotateLeftRaw: ((angle: number) => void) | null =
+        typeof anyControls._rotateLeft === 'function'
+          ? anyControls._rotateLeft
+          : typeof anyControls.rotateLeft === 'function'
+            ? anyControls.rotateLeft
+            : null;
+      const rotateUpRaw: ((angle: number) => void) | null =
+        typeof anyControls._rotateUp === 'function'
+          ? anyControls._rotateUp
+          : typeof anyControls.rotateUp === 'function'
+            ? anyControls.rotateUp
+            : null;
+      const rotateLeftNative = rotateLeftRaw ? rotateLeftRaw.bind(controls) : null;
+      const rotateUpNative = rotateUpRaw ? rotateUpRaw.bind(controls) : null;
+      if (rotateLeftNative && rotateUpNative) {
+        controls.enableRotate = false;
+      } else {
+        controls.enableRotate = true;
+        console.warn(
+          '[pose3d] OrbitControls 缺少 rotateLeft/_rotateLeft，左键旋转已回退原生（拖动方向不跟随画面倾斜）'
+        );
+      }
+
+      // 视角拖动开始 = 一次相机操作：此刻相机还没动，先压栈。
+      // 与 fov 事件不重复：fov 走滑块只改 camera.fov，不触发 OrbitControls 的 start。
+      const handleControlsStart = () => {
+        pushPoseUndoRef.current();
+      };
+      controls.addEventListener('start', handleControlsStart);
 
       // 初始化相机位置（只在切换 shotId 时做一次）
       // 后续 framing/cameraAngle 的变化由下面的 useEffect 只更新相机参数，不重建场景
       // @ts-ignore - initialShot 来自 store，结构与 Shot 一致
       applyCameraForShot(camera, controls, initialShot);
+
+      // 视角（fov）：滑块与画面必须一致 —— 优先取已存场景快照里的 fov，其次 pose3d.camera.fov，都没有用 50
+      {
+        camera.fov = resolveFov(initialShot);
+        camera.updateProjectionMatrix();
+      }
+
+      // 相机倾斜（roll）：从镜头参数读回；只在渲染前绕局部 Z 轴叠加，不碰相机与控制器
+      rollRef.current = resolveRoll(initialShot);
+
+      // 染色：从镜头参数读回（scene.tint 优先），角色异步加载完成后由 onLoaded 补色
+      {
+        const p3d = (initialShot as any)?.sourceParams?.pose3d;
+        const storedTint = p3d?.scene?.tint ?? p3d?.tint;
+        tintRef.current = storedTint
+          ? { color: String(storedTint.color), strength: Number(storedTint.strength) || 0 }
+          : null;
+      }
+
+      // 每个镜头一条撤销队列：切镜头时清空，避免把上一个镜头的快照套到这个镜头
+      undoStackRef.current.length = 0;
+      redoStackRef.current.length = 0;
+      lastPushKeyRef.current = '';
+      fovUndoPushedRef.current = false;
+      rollUndoPushedRef.current = false;
 
       cameraRef.current = camera;
 
@@ -1810,8 +2461,11 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
       const animate = () => {
         animationFrameRef.current = requestAnimationFrame(animate);
         
-        // 更新控制器
+        // 控制器完全原生：先 update()（原生数学，不受倾斜影响）
         controls.update();
+        // 再施加画面倾斜：update() 里的 lookAt 会覆盖相机姿态，上一帧的叠加不保留，所以每帧都要重加一次。
+        // 这里只改相机朝向的滚转分量，不动 position/spherical/target，下一帧控制器照常工作。
+        applyRenderRoll(camera, rollRef.current);
         
         // 若当前附着在 IK target 上，先跑 CCD IK 再更新骨骼
         const attached = transformControlsRef.current?.object;
@@ -1904,7 +2558,6 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
       };
       animate();
 
-      // 处理容器/窗口大小变化（拖拽 controls 面板时仅容器尺寸变化，需用 ResizeObserver）
       const handleResize = () => {
         if (!containerRef.current || !camera || !renderer) return;
         const w = containerRef.current.clientWidth;
@@ -2031,6 +2684,7 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         if (changed) {
           event.preventDefault();
           controls.update();
+          applyRenderRoll(camera, rollRef.current);
           renderer.render(scene, camera);
         }
       };
@@ -2147,6 +2801,215 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
       };
       renderer.domElement.addEventListener('click', handleCanvasClick);
 
+      // ===== 左键旋转接管：拖动方向跟随画面倾斜（roll）=====
+      // 为什么必须接管：倾斜是渲染前把相机绕视线轴再转 roll（applyRenderRoll），控制器完全不知情，
+      // 所以原生左键拖动永远沿「世界地面轴」——画面转了 20°，手指方向与画面水平差了 20°，
+      // 看着就像拖动方向歪了。这里把像素位移先按 -roll 转回「未倾斜的画面坐标系」，
+      // 再交给控制器同一套球坐标增量（_rotateLeft/_rotateUp）：灵敏度、极角 clamp、撤销点全部与原生一致。
+      const canvasEl = renderer.domElement;
+      /** 正在用左键拖相机 */
+      let orbiting = false;
+      let orbitPointerId = -1;
+      let lastOrbitX = 0;
+      let lastOrbitY = 0;
+      /** 上一次左键按下没接管旋转的原因（排障用，暴露在 __pose3dDebug.orbit()） */
+      let orbitBail = '';
+      /** 上一次被判定为「压在控件上」时命中的对象名（排障用） */
+      let orbitHitName = '';
+
+      /** 落点是否压在可拖拽的骨骼控件（jointHandle / IK target / 头环 / 根环 / TransformControls gizmo）上。
+       *  命中就不接管：那是「选骨骼/拖 gizmo」，不是转相机。身体网格不算——压在模型身上照样能转视角。 */
+      const isPointerOverGizmo = (event: PointerEvent): boolean => {
+        const cam = cameraRef.current;
+        if (!cam) return false;
+        const rect = canvasEl.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const ndc = {
+          x: ((event.clientX - rect.left) / rect.width) * 2 - 1,
+          y: -((event.clientY - rect.top) / rect.height) * 2 + 1,
+        };
+        raycasterRef.current.setFromCamera(ndc as any, cam);
+        const targets: THREE.Object3D[] = [];
+        const selectedId = selectedCharacterIdRef.current;
+        if (selectedId) {
+          const c = charactersRef.current.get(selectedId);
+          if (c) {
+            if (c.rootTarget) targets.push(c.rootTarget);
+            if (c.headRing) targets.push(c.headRing);
+            if (c.ikTargets) for (const t of Object.values(c.ikTargets)) if (t) targets.push(t);
+            c.jointHandles?.forEach((h) => targets.push(h));
+          }
+        }
+        // gizmo 本体也在画面上：漂浮在模型外的箭头/圆环同样不能被当成空白区
+        const collectGizmo = (tc: any, visibleOk: boolean) => {
+          if (!tc || !visibleOk) return;
+          const root = tc._root ?? tc;
+          if (root instanceof THREE.Object3D) targets.push(root);
+        };
+        charactersRef.current.forEach((c) => collectGizmo(c.transformControls, (c.transformControls as any).visible !== false));
+        objectsRef.current.forEach((o) => collectGizmo(o.transformControls, true));
+        if (targets.length === 0) return false;
+        const hits = raycasterRef.current.intersectObjects(targets, true);
+        if (hits.length === 0) return false;
+        // 射线不看 visible：隐藏的 gizmo / 未选中角色的关节手柄照样会被"命中"。
+        // 只有「整条父链都可见」的命中才算真的压在控件上。
+        const isVisibleChain = (o: THREE.Object3D | null): boolean => {
+          let n: THREE.Object3D | null = o;
+          while (n) {
+            if (!n.visible) return false;
+            n = n.parent;
+          }
+          return true;
+        };
+        // TransformControlsPlane 是 TransformControls 内部那块 1000×1000 的拖拽辅助平面，
+        // 永远挡在画面中间：它命中不代表「点在 gizmo 上」，必须排除，否则空白处全被它吃掉。
+        const hit = hits.find(
+          (h: THREE.Intersection) => h.object.type !== 'TransformControlsPlane' && isVisibleChain(h.object)
+        );
+        if (!hit) return false;
+        orbitHitName = hit.object.name || hit.object.type;
+        return true;
+      };
+
+      const onOrbitPointerDown = (event: PointerEvent) => {
+        orbitBail = '';
+        if (!rotateLeftNative || !rotateUpNative) return (orbitBail = 'no-rotate-fn'); // 已回退原生
+        if (event.button !== 0) return (orbitBail = 'button'); // 右键平移 / 中键走原生
+        if (event.pointerType === 'touch') return (orbitBail = 'touch'); // 触屏留给控制器，避免和多指缩放打架
+        const tcAny: any = transformControlsRef.current;
+        if (tcAny && (tcAny.dragging === true || tcAny.axis)) return (orbitBail = 'gizmo-active'); // 正在拖 gizmo / 悬停在 gizmo 轴上
+        if (controlsRef.current?.enabled === false) return (orbitBail = 'controls-disabled'); // gizmo 拖拽期间控制器被临时禁用
+        if (isPointerOverGizmo(event)) return (orbitBail = 'hit-gizmo:' + orbitHitName); // 压在骨骼控件上：交给现有 click → TransformControls
+        orbiting = true;
+        orbitPointerId = event.pointerId;
+        lastOrbitX = event.clientX;
+        lastOrbitY = event.clientY;
+        // 与控制器原生 'start' 同义：一次相机操作 = 一个撤销点，此刻相机还没动。
+        // （enableRotate 关了以后控制器不会再为左键派发 start，这个点必须自己压）
+        pushPoseUndoRef.current();
+        // 快速拖出 canvas 仍要继续转：捕获指针（控制器同一元素上也会设一次，幂等）
+        try {
+          canvasEl.setPointerCapture(event.pointerId);
+        } catch {
+          /* 指针已失效时忽略 */
+        }
+      };
+
+      const onOrbitPointerMove = (event: PointerEvent) => {
+        if (!orbiting || event.pointerId !== orbitPointerId) return;
+        const rl = rotateLeftNative;
+        const ru = rotateUpNative;
+        if (!rl || !ru) return;
+        const dx = event.clientX - lastOrbitX;
+        const dy = event.clientY - lastOrbitY;
+        if (dx === 0 && dy === 0) return;
+        lastOrbitX = event.clientX;
+        lastOrbitY = event.clientY;
+        // 屏幕上看到的「水平」= 未倾斜画面转过 roll 之后的方向。把位移按 +roll 转回去，
+        // 等于告诉控制器「用户是在未倾斜画面上这么拖的」—— 于是画面里物体的移动方向就是手指方向。
+        // 符号实测校准（roll=+20、水平拖 100px）：用 R(+roll) 时首段位移 0.0°，用 R(−roll) 时 −42.7°；
+        // 不补偿（原生）则是 −20.0°，正好等于世界地面轴的投影 —— 与用户报告的旧症状一致。
+        const rollRad = ((rollRef.current || 0) * Math.PI) / 180;
+        const cosR = Math.cos(rollRad);
+        const sinR = Math.sin(rollRad);
+        const dxr = dx * cosR + dy * sinR;
+        const dyr = -dx * sinR + dy * cosR;
+        // 灵敏度逐字照抄原生 _handleMouseMoveRotate：twoPI * 像素 / clientHeight（除的是高，不是宽）
+        const k = (2 * Math.PI) / (canvasEl.clientHeight || 1);
+        rl(dxr * k);
+        ru(dyr * k);
+        // 增量在 update() 里统一应用（含 phi clamp + makeSafe，极角到不了 0/π，翻不了）
+        controls.update();
+        // update() 里的 lookAt 会覆盖相机姿态，倾斜要在渲染前补回来（与 animate 同序）
+        applyRenderRoll(camera, rollRef.current);
+        renderer.render(scene, camera);
+      };
+
+      const onOrbitPointerEnd = (event: PointerEvent) => {
+        if (!orbiting || event.pointerId !== orbitPointerId) return;
+        orbiting = false;
+        orbitPointerId = -1;
+        applyRenderRoll(camera, rollRef.current);
+        renderer.render(scene, camera);
+      };
+
+      canvasEl.addEventListener('pointerdown', onOrbitPointerDown);
+      canvasEl.addEventListener('pointermove', onOrbitPointerMove);
+      canvasEl.addEventListener('pointerup', onOrbitPointerEnd);
+      canvasEl.addEventListener('pointercancel', onOrbitPointerEnd);
+
+      // 自测 / 排障桥：只读快照，不改变渲染行为（CDP 验证相机、道具、染色、撤销深度时读它）
+      (window as any).__pose3dDebug = {
+        camera: () => {
+          const c = cameraRef.current;
+          const t = controlsRef.current?.target;
+          return c
+            ? {
+                position: [c.position.x, c.position.y, c.position.z],
+                target: t ? [t.x, t.y, t.z] : null,
+                fov: c.fov,
+                rotationZ: c.rotation.z,
+                // 倾斜不走欧拉 z：每帧在 lookAt 之后 rotateZ 叠加；up 恒为 (0,1,0)
+                up: [c.up.x, c.up.y, c.up.z],
+                roll: rollRef.current,
+              }
+            : null;
+        },
+        damping: () => controlsRef.current?.enableDamping ?? null,
+        /** 左键旋转接管状态（排障 / 验收用）：bail = 上次按下为什么没接管 */
+        orbit: () => {
+          const c = controlsRef.current as any;
+          const tc = transformControlsRef.current as any;
+          return {
+            rotateFn: !!rotateLeftNative,
+            enableRotate: c?.enableRotate ?? null,
+            enabled: c?.enabled ?? null,
+            orbiting,
+            bail: orbitBail,
+            tcVisible: tc?.visible ?? null,
+            tcAxis: tc?.axis ?? null,
+            tcDragging: tc?.dragging ?? null,
+          };
+        },
+        tint: () => (tintRef.current ? { ...tintRef.current } : null),
+        objects: () => Array.from(objectsRef.current.values()).map((o) => ({
+          id: o.id,
+          modelPath: o.modelPath,
+          name: o.name,
+          position: [o.group.position.x, o.group.position.y, o.group.position.z] as [number, number, number],
+        })),
+        characters: () => Array.from(charactersRef.current.values()).map((c) => c.id),
+        /** 场景里第一个角色的首个材质颜色（十六进制），用来验证染色真的落到材质上 */
+        materialColor: () => {
+          const first = Array.from(charactersRef.current.values())[0];
+          if (!first) return null;
+          let hex: string | null = null;
+          first.group.traverse((ch: THREE.Object3D) => {
+            if (hex) return;
+            if (!(ch instanceof THREE.Mesh) || ch.userData.gizmo) return;
+            const m = Array.isArray(ch.material) ? ch.material[0] : ch.material;
+            if (m && 'color' in m && (m as THREE.MeshStandardMaterial).color?.isColor) {
+              hex = '#' + (m as THREE.MeshStandardMaterial).color.getHexString();
+            }
+          });
+          return hex;
+        },
+        /** 世界坐标 → 视口 CSS 像素（x, y, 是否在近平面内），用来算鼠标该点哪儿 */
+        project: (p: [number, number, number]) => {
+          const cam = cameraRef.current;
+          if (!cam || !containerRef.current) return null;
+          const v = new THREE.Vector3(p[0], p[1], p[2]).project(cam);
+          const rect = containerRef.current.getBoundingClientRect();
+          return {
+            x: rect.left + ((v.x + 1) / 2) * rect.width,
+            y: rect.top + ((1 - v.y) / 2) * rect.height,
+            ndc: [v.x, v.y, v.z],
+          };
+        },
+        undoDepth: () => undoStackRef.current.length,
+        redoDepth: () => redoStackRef.current.length,
+      };
+
       // 清理函数
       return () => {
         // 销毁前先捕获当前姿态写回「旧 shot」（此时场景和角色都还在）
@@ -2163,7 +3026,7 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
                   ...prevSource,
                   pose3d: { ...(prevSource.pose3d || {}), scene: sceneData },
                 },
-              } as any);
+              } as any, { history: 'skip' });
             }
           }
         } catch (err) {
@@ -2171,6 +3034,10 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
         }
 
         renderer.domElement.removeEventListener('click', handleCanvasClick);
+        renderer.domElement.removeEventListener('pointerdown', onOrbitPointerDown);
+        renderer.domElement.removeEventListener('pointermove', onOrbitPointerMove);
+        renderer.domElement.removeEventListener('pointerup', onOrbitPointerEnd);
+        renderer.domElement.removeEventListener('pointercancel', onOrbitPointerEnd);
         window.removeEventListener('resize', handleResize);
         if (resizeObserver) {
           resizeObserver.disconnect();
@@ -2228,8 +3095,10 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
 
         // 清理控制器
         if (controls) {
+          controls.removeEventListener('start', handleControlsStart);
           controls.dispose();
         }
+        delete (window as any).__pose3dDebug;
         
         // 清理渲染器和 WebGL 上下文
         if (renderer) {
@@ -2293,7 +3162,7 @@ export const PoseEditorCanvas = forwardRef<PoseEditorCanvasRef, PoseEditorCanvas
               ...prevSource,
               pose3d: { ...(prevSource.pose3d || {}), scene: sceneData },
             },
-          } as any);
+          } as any, { history: 'skip' });
           lastSavedPoseRef.current = serialized;
         } catch (err) {
           console.warn('自动保存 3D 姿态失败', err);

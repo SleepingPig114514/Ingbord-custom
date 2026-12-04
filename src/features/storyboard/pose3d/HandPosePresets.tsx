@@ -15,6 +15,7 @@ export function HandPosePresets({ shotId, canvasRef }: HandPosePresetsProps) {
   const getShot = useProjectStore((state) => state.getShot);
   const [handPoses, setHandPoses] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(true);
   const [handSide, setHandSide] = useState<'both' | 'left' | 'right'>('both');
 
@@ -35,12 +36,17 @@ export function HandPosePresets({ shotId, canvasRef }: HandPosePresetsProps) {
           }));
           posesArray.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
           setHandPoses(posesArray);
+          setError(null);
         } else {
           setHandPoses([]);
+          setError(
+            `加载手部动作库失败：${getAssetPath('/models/poses/hand-poses.json')} → HTTP ${response.status} ${response.statusText}`
+          );
         }
       } catch (error) {
         console.error('加载手部动作库失败:', error);
         setHandPoses([]);
+        setError(`加载手部动作库失败：${String(error)}`);
       } finally {
         setLoading(false);
       }
@@ -180,6 +186,10 @@ export function HandPosePresets({ shotId, canvasRef }: HandPosePresetsProps) {
               </div>
               <p className="text-xs text-gray-400 mt-1">{t('pose3d.applyHandPoseHint')}</p>
             </>
+          ) : error ? (
+            <div className="text-xs text-red-600 dark:text-red-400 whitespace-pre-wrap break-all border border-red-400 p-2">
+              {error}
+            </div>
           ) : null}
         </>
       )}

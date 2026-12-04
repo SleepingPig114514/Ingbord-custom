@@ -37,6 +37,8 @@ export interface Camera {
   position: { x: number; y: number; z: number };
   rotation: { x: number; y: number; z: number };
   fov: number; // 视野角度，默认 50
+  /** 相机倾斜（roll），单位度，-45~45，默认 0 */
+  roll?: number;
 }
 
 // 标注图层
@@ -55,6 +57,18 @@ export interface Pose3DSceneCharacter {
   scale: number;
   /** 骨骼原名 → [x, y, z, w] 四元数 */
   bones: Record<string, [number, number, number, number]>;
+  /** 骨骼原名 → 完整变换（position/quaternion/scale），旧快照无此字段 */
+  boneTransforms?: Record<string, {
+    p: [number, number, number];
+    q: [number, number, number, number];
+    s: [number, number, number];
+  }>;
+  /** IK 目标点/根目标/头环 的局部坐标（相对角色 group） */
+  ik?: {
+    targets?: Record<string, [number, number, number]>;
+    root?: [number, number, number];
+    head?: [number, number, number];
+  };
 }
 
 export interface Pose3DScene {
@@ -64,7 +78,23 @@ export interface Pose3DScene {
     position: [number, number, number];
     target: [number, number, number];
     fov: number;
+    /** 相机倾斜（度），旧快照无此字段 */
+    roll?: number;
   } | null;
+  /** 场景道具（椅子/桌子/摄像机模型等），旧快照无此字段 → 恢复时不动现有对象 */
+  objects?: Pose3DSceneObject[];
+  /** 模型染色（颜色 + 强度 0~1），旧快照无此字段 */
+  tint?: { color: string; strength: number };
+}
+
+/** 3D 场景里的道具：按 objectId + modelPath 认回同一个对象 */
+export interface Pose3DSceneObject {
+  objectId: string;
+  modelPath: string;
+  name: string;
+  position: [number, number, number];
+  quaternion: [number, number, number, number];
+  scale: [number, number, number];
 }
 
 // 来源参数
@@ -76,6 +106,8 @@ export interface SourceParams {
     renderStyle: 'wireframe'; // MVP 固定为线稿
     /** 3D 编辑器完整场景快照（角色骨骼 + 相机），用于切换镜头/重开工程后恢复 */
     scene?: Pose3DScene;
+    /** 模型染色（颜色 + 强度 0~1）；与 scene.tint 同步写，便于切镜头后读回 */
+    tint?: { color: string; strength: number };
   };
   
   // 标注来源

@@ -13,8 +13,37 @@ import {
   unbindShotFromParent,
 } from '../utils/shotNumbering';
 
+/* ===== 分镜撤销/重做历史（模块级，保存 shots 数组引用；store 全量不可变更新，无需深拷贝） ===== */
+const MAX_SHOT_HISTORY = 50;
+const shotHistory: Shot[][] = [];
+const shotFuture: Shot[][] = [];
+let lastMergeShotId = '';
+let lastMergeAt = 0;
+const MERGE_WINDOW_MS = 900;
+
+function pushShotHistory(shots: Shot[]) {
+  shotHistory.push(shots);
+  if (shotHistory.length > MAX_SHOT_HISTORY) shotHistory.shift();
+  shotFuture.length = 0;
+}
+
+function historyCounts() {
+  return { undoDepth: shotHistory.length, redoDepth: shotFuture.length };
+}
+
+function clearShotHistory() {
+  shotHistory.length = 0;
+  shotFuture.length = 0;
+  lastMergeShotId = '';
+  lastMergeAt = 0;
+}
+
 interface ProjectStore {
   project: Project | null;
+  undoDepth: number;
+  redoDepth: number;
+  undoShots: () => boolean;
+  redoShots: () => boolean;
   
   // Actions
   initProject: (name?: string) => void;
@@ -55,7 +84,7 @@ interface ProjectStore {
   
   // Shot CRUD
   createShot: () => string; // 返回新创建的 shot id
-  updateShot: (shotId: string, updates: Partial<Shot>) => void;
+  updateShot: (shotId: string, updates: Partial<Shot>, opts?: { history?: 'push' | 'merge' | 'skip' }) => void;
   deleteShot: (shotId: string) => void;
   duplicateShot: (shotId: string) => string; // 返回新复制的 shot id
   /** 按拖拽的 active/over 成组重排 */
@@ -99,8 +128,11 @@ const withNormalizedShots = (project: Project): Project => ({
 
 export const useProjectStore = create<ProjectStore>((set, get) => ({
   project: null,
+  undoDepth: 0,
+  redoDepth: 0,
   
   initProject: (name = '未命名项目') => {
+    clearShotHistory();
     const project: Project = {
       id: createId(),
       name,
@@ -110,7 +142,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-    set({ project });
+    set({ project, ...historyCounts() });
     // 立即写入本机缓存，保证新建工程后刷新仍是新工程进度
     try {
       saveProjectToLocalSync(project);
@@ -120,10 +152,12 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
   },
   
   setProjectFromServer: (project: Project) => {
-    set({ project: withNormalizedShots(project) });
+    clearShotHistory();
+    set({ project: withNormalizedShots(project), ...historyCounts() });
   },
   
   importProject: async (importData) => {
+    clearShotHistory();
     const now = Date.now();
     
     // 创建新项目
@@ -180,7 +214,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
     // 按 order 排序，并推断复制关系
     shots.sort((a, b) => a.order - b.order);
     project.shots = normalizeShotRelationships(shots);
-    set({ project });
+    set({ project, ...historyCounts() });
   },
   
   updateProjectName: (name: string) => {
@@ -192,6 +226,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
           name,
           updatedAt: Date.now(),
         },
+        ...historyCounts(),
       });
     }
   },
@@ -206,6 +241,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
           aspectRatio: aspectRatio as any,
           updatedAt: Date.now(),
         },
+        ...historyCounts(),
       });
     }
   },
@@ -219,6 +255,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
           pdfHeaderText: text,
           updatedAt: Date.now(),
         },
+        ...historyCounts(),
       });
     }
   },
@@ -243,6 +280,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
         pdfPageHeightMm: clampMm(layout.pdfPageHeightMm, project.pdfPageHeightMm || 210),
         updatedAt: Date.now(),
       },
+      ...historyCounts(),
     });
   },
   
@@ -255,6 +293,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
     }
     if (!project) return '';
 
+    pushShotHistory(project.shots);
     const shots = normalizeShotRelationships(project.shots);
     const nextMain = nextMainNumberFromLast(shots);
     const nextOrder =
@@ -267,13 +306,22 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
       shots: [...shots, newShot],
       updatedAt: Date.now(),
     };
-    set({ project: updatedProject });
+    set({ project: updatedProject, ...historyCounts() });
     return newShot.id;
   },
   
-  updateShot: (shotId: string, updates: Partial<Shot>) => {
+  updateShot: (shotId: string, updates: Partial<Shot>, opts?: { history?: 'push' | 'merge' | 'skip' }) => {
     const { project } = get();
     if (!project) return;
+    const mode = opts?.history ?? 'merge';
+    if (mode !== 'skip') {
+      const now = Date.now();
+      if (mode === 'push' || shotId !== lastMergeShotId || now - lastMergeAt > MERGE_WINDOW_MS) {
+        pushShotHistory(project.shots);
+      }
+      lastMergeShotId = shotId;
+      lastMergeAt = now;
+    }
     
     const updatedShots = project.shots.map((shot) =>
       shot.id === shotId
@@ -287,6 +335,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
         shots: updatedShots,
         updatedAt: Date.now(),
       },
+      ...historyCounts(),
     });
   },
   
@@ -294,6 +343,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
     const { project } = get();
     if (!project) return;
 
+    pushShotHistory(project.shots);
     const normalized = normalizeShotRelationships(project.shots);
     let remaining = normalized.filter((shot) => shot.id !== shotId);
 
@@ -322,6 +372,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
         shots: renumbered,
         updatedAt: Date.now(),
       },
+      ...historyCounts(),
     });
   },
   
@@ -331,6 +382,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
     const sourceShot = project.shots.find((s) => s.id === shotId);
     if (!sourceShot) return '';
 
+    pushShotHistory(project.shots);
     const newId = createId();
     const now = Date.now();
     const { shots, newShotId } = insertDuplicateAfterSource(
@@ -351,6 +403,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
         shots,
         updatedAt: now,
       },
+      ...historyCounts(),
     });
     return newShotId;
   },
@@ -359,6 +412,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
     const { project } = get();
     if (!project || activeId === overId) return;
 
+    pushShotHistory(project.shots);
     const normalized = normalizeShotRelationships(project.shots);
     const reordered = moveShotGroups(normalized, activeId, overId);
 
@@ -368,6 +422,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
         shots: reordered,
         updatedAt: Date.now(),
       },
+      ...historyCounts(),
     });
   },
   
@@ -375,6 +430,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
     const { project } = get();
     if (!project) return;
     
+    pushShotHistory(project.shots);
     const shotMap = new Map(
       normalizeShotRelationships(project.shots).map((shot) => [shot.id, shot])
     );
@@ -392,6 +448,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
         shots: renumbered,
         updatedAt: Date.now(),
       },
+      ...historyCounts(),
     });
   },
 
@@ -399,6 +456,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
     const { project } = get();
     if (!project) return;
 
+    pushShotHistory(project.shots);
     const shots = unbindShotFromParent(project.shots, shotId);
     set({
       project: {
@@ -406,9 +464,35 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
         shots,
         updatedAt: Date.now(),
       },
+      ...historyCounts(),
     });
   },
   
+  undoShots: () => {
+    const { project } = get();
+    if (!project || shotHistory.length === 0) return false;
+    shotFuture.push(project.shots);
+    const prev = shotHistory.pop()!;
+    set({
+      project: { ...project, shots: prev, updatedAt: Date.now() },
+      ...historyCounts(),
+    });
+    return true;
+  },
+
+  redoShots: () => {
+    const { project } = get();
+    if (!project || shotFuture.length === 0) return false;
+    shotHistory.push(project.shots);
+    if (shotHistory.length > MAX_SHOT_HISTORY) shotHistory.shift();
+    const next = shotFuture.pop()!;
+    set({
+      project: { ...project, shots: next, updatedAt: Date.now() },
+      ...historyCounts(),
+    });
+    return true;
+  },
+
   getShot: (shotId: string) => {
     const { project } = get();
     return project?.shots.find((s) => s.id === shotId);
@@ -424,6 +508,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
     const { project } = get();
     if (!project) return;
     
+    pushShotHistory(project.shots);
     const updatedShots = project.shots.map((shot) => {
       if (shot.id === shotId) {
         const versions = shot.imageVersions || [];
@@ -459,7 +544,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
       updatedAt: Date.now(),
     };
 
-    set({ project: updatedProject });
+    set({ project: updatedProject, ...historyCounts() });
 
     // 立即同步写入本地缓存，确保AI生图版本在刷新后仍能保留
     try {
@@ -473,6 +558,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
     const { project } = get();
     if (!project) return;
     
+    pushShotHistory(project.shots);
     const updatedShots = project.shots.map((shot) => {
       if (shot.id === shotId) {
         const versions = shot.imageVersions || [];
@@ -495,7 +581,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
       updatedAt: Date.now(),
     };
 
-    set({ project: updatedProject });
+    set({ project: updatedProject, ...historyCounts() });
 
     // 同步更新本地缓存，保证当前激活版本在刷新后恢复
     try {

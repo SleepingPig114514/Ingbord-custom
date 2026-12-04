@@ -10,6 +10,24 @@ interface PoseControlsProps {
   shotId: string;
 }
 
+/** 默认染色：与旧的本地初始值一致 */
+const DEFAULT_TINT_COLOR = '#ff6633';
+
+/** 把 store 里的 tint（`颜色|强度`）解析开；空串 = 从未染色 */
+function parseTintKey(key: string): { color: string; strength: number } {
+  if (!key) return { color: DEFAULT_TINT_COLOR, strength: 0 };
+  const [color, strength] = key.split('|');
+  return { color: color || DEFAULT_TINT_COLOR, strength: Number(strength) || 0 };
+}
+
+/** 从镜头里读 tint：pose3d.tint 优先，其次 scene.tint；返回可比较的字符串（引用稳定的选择器结果） */
+function readTintKey(shot: any): string {
+  const pose3d = shot?.sourceParams?.pose3d;
+  const tint = pose3d?.tint ?? pose3d?.scene?.tint;
+  if (!tint) return '';
+  return `${String(tint.color)}|${Number(tint.strength) || 0}`;
+}
+
 export const PoseControls = forwardRef<PoseEditorCanvasRef, PoseControlsProps>(
   ({ shotId }, refFromProps) => {
     const { t } = useTranslation();
@@ -20,10 +38,25 @@ export const PoseControls = forwardRef<PoseEditorCanvasRef, PoseControlsProps>(
     const ref = refFromProps ?? canvasRefFromContext;
     const [transformMode, setTransformMode] = useState<'translate' | 'rotate' | 'scale'>('translate');
     const [scaleInput, setScaleInput] = useState<string>('1');
-    const [modelColor, setModelColor] = useState('#ff6633');
-    const [tintStrength, setTintStrength] = useState(0);
+    // 染色初值取自镜头（切镜头 / 重开工程后颜色不丢）；store 里存成 `颜色|强度` 字符串便于比较
+    const storedTintKey = useProjectStore((state) => {
+      const s: any = state.project?.shots?.find((x) => x.id === shotId);
+      return readTintKey(s);
+    });
+    const [modelColor, setModelColor] = useState<string>(() => parseTintKey(storedTintKey).color);
+    const [tintStrength, setTintStrength] = useState<number>(
+      () => Math.round(parseTintKey(storedTintKey).strength * 100)
+    );
     const [includeGround, setIncludeGround] = useState(false);
     const scaleInputRef = useRef<HTMLInputElement | null>(null);
+
+    // 外部（换镜头 / 撤销）改了 tint 时同步滑块与色块
+    useEffect(() => {
+      const parsed = parseTintKey(storedTintKey);
+      const nextStrength = Math.round(parsed.strength * 100);
+      setModelColor((prev) => (prev.toLowerCase() !== parsed.color.toLowerCase() ? parsed.color : prev));
+      setTintStrength((prev) => (prev !== nextStrength ? nextStrength : prev));
+    }, [storedTintKey, shotId]);
 
     const shot = getShot(shotId);
     if (!shot) return null;

@@ -62,6 +62,63 @@
 - 方法：`desktop-shim.js` 把 `window.clapboardDesktop` 接到本机 `/api/desktop/*` 磁盘工程库；`index.html` 在 `main.tsx` 之前以普通 script 引入 `/Ingbord/desktop-shim.js`。
 - 说明：这一层只在使用 `tools/` 里的桌面安装层时才真正生效，纯浏览器打开时对应接口不存在。
 
+### 7. 3D 姿态编辑器统一撤销队列
+
+- 文件：`src/features/storyboard/pose3d/PoseEditorCanvas.tsx`
+- 方法：一个 `undoStackRef` / `redoStackRef`（`MAX_POSE_UNDO = 30`），快照类型为 `Pose3DScene`。以下操作**全部压同一个栈**：姿态预设、骨骼旋转、骨骼位移（移动模式）、IK 目标点拖动、视角 fov、相机倾斜、模型颜色、增删角色、增删道具、拖拽相机、相机预设。
+- 快捷键：`Ctrl+Z` 撤销，`Ctrl+Y` 或 `Ctrl+Shift+Z` 重做，捕获级监听（先于画布自身的冒泡监听）。
+- 原因：此前各操作各自记账或干脆不入栈，撤销只覆盖部分路径，用户无法按操作顺序回退。
+
+### 8. 分镜列表撤销 / 重做
+
+- 文件：`src/store/projectStore.ts`
+- 方法：模块级 `shotHistory` / `shotFuture`，上限 `MAX_SHOT_HISTORY = 50`；`updateShot` 新增 `opts.history: 'push' | 'merge' | 'skip'`，**同一镜头 900ms 内的连续改动合并为一步**（`MERGE_WINDOW_MS = 900`，按镜头 id + 时间窗判定）；对外暴露 `undoShots` / `redoShots` / `undoDepth` / `redoDepth`。
+- 原因：拖动滑块一类高频改动若逐帧压栈，一次拖动就会占满整个撤销队列，撤销要按几十次才退得回一步。
+
+### 9. 模型颜色（tint）随工程持久化
+
+- 文件：`src/types/index.ts`、`src/features/storyboard/pose3d/PoseEditorCanvas.tsx`
+- 方法：`Pose3DScene.tint` 与 `sourceParams.pose3d.tint` **同步写**（`{ color, strength }`，强度 0~1），载入镜头时优先读 `scene.tint`，缺省回退 `pose3d.tint`。
+- 原因：此前染色只作用于当前 Three.js 材质，切镜头即丢，回到镜头又要重新调一次。
+
+### 10. 道具 / 家具随工程持久化
+
+- 文件：`src/types/index.ts`、`src/features/storyboard/pose3d/PoseEditorCanvas.tsx`
+- 方法：新增 `Pose3DScene.objects?: Pose3DSceneObject[]`，每项记录 `objectId` / `modelPath` / `name` / `position` / `quaternion` / `scale`；恢复时按 `objectId + modelPath` 认回同一个对象（不是按数组下标）。
+- 兼容：旧快照没有 `objects` 字段时**不动现有对象**，不会被空数组清空场景。
+- 原因：此前道具位置/旋转/缩放只在内存里，切镜头后摆放全部复位。
+
+### 11. 视角滑块 5–170° 与复位
+
+- 文件：`src/features/storyboard/pose3d/CameraControls.tsx`、`PoseEditorCanvas.tsx`
+- 方法：`FOV_MIN = 5` / `FOV_MAX = 170`，取值按整数（`Math.round` 后夹取），复位按钮回 50°。拖动中只广播 `pose3d:fov`（`commit: false`），松手才写盘，同时写 `pose3d.camera.fov` 与 `pose3d.scene.camera.fov`（scene 不存在就不造）。
+- 原因：原滑块范围窄且没有复位，长焦/广角两端都调不到；每帧写盘会把工程反复刷盘。
+
+### 12. 相机倾斜（荷兰角）±180° 与复位
+
+- 文件：`src/features/storyboard/pose3d/CameraControls.tsx`、`PoseEditorCanvas.tsx`
+- 方法：`ROLL_MIN = -180` / `ROLL_MAX = 180`，复位 0°；存 `pose3d.scene.camera.roll`（缺失回退 `pose3d.camera.roll`，再缺省 0）。
+- 实现：**渲染层叠加**——每帧 `lookAt` 之后对相机自身 Z 轴 `camera.rotateZ(roll)`。不改相机 `up`、不写控制器内部状态，所以控制器看到的仍是未倾斜的相机，拖动行为与无倾斜时**逐位一致**。
+- 原因：直接给相机加欧拉 z 会让 OrbitControls 的球坐标增量打在倾斜后的坐标轴上，拖动方向与手感全变。
+
+### 13. 倾斜不为 0 时，左键拖动方向跟随画面水平 / 垂直
+
+- 文件：`src/features/storyboard/pose3d/PoseEditorCanvas.tsx`
+- 方法：倾斜存在时接管左键旋转——把鼠标位移**按倾斜角旋转**后，再交给控制器同一套球坐标增量（`_rotateLeft` / `_rotateUp`），灵敏度、极角 clamp、撤销压栈点都与原生一致。点中骨骼或手柄时仍走原来的拖拽逻辑；**右键平移与滚轮缩放保持原生**，不做接管。
+- 原因：倾斜后画面的"上"已经不是世界的上，按屏幕方向拖会感觉相机在斜着走。
+
+### 14. 关闭 OrbitControls 阻尼
+
+- 文件：`src/features/storyboard/pose3d/PoseEditorCanvas.tsx`
+- 方法：`controls.enableDamping = false`，松手立即停止，不再有几帧滑行。
+- 原因：阻尼滑行与逐帧撤销快照、与倾斜下的自定义拖动叠加时会拖尾，手感也不可控。
+
+### 15. 键盘焦点放宽
+
+- 文件：`src/features/storyboard/pose3d/PoseEditorCanvas.tsx`
+- 方法：`Ctrl+Z` / `Ctrl+Y` 在 `range` / `color` / `checkbox` / `radio` / `button` 等控件上**仍然生效**；只在会吃掉字符输入的控件里让路：`textarea`、`contenteditable`，以及 `input` 的 `text` / `search` / `number` / `password` / `email` / `url` / `tel` 类型。
+- 原因：调完滑块焦点还在滑块上，此时按 `Ctrl+Z` 原版什么都不发生，看着像撤销坏了。
+
 ## 桌面安装层（`tools/` 三个文件）
 
 | 文件 | 作用 |
@@ -91,6 +148,8 @@
 - 端口**固定 8731**，被占用时服务起不来，没有自动换端口的逻辑。
 - **只支持 Windows**（`.bat` 入口、Edge 路径、PowerShell 探测进程都按 Windows 写）。
 - 源码改动需要自行 `npm install` 后构建；`dist/` 已构建并提交，**直接用不需要装 Node**。
+- 相机倾斜依赖 OrbitControls 的**私有旋转方法**：Three 0.182 里是 `_rotateLeft` / `_rotateUp`（旧版是 `rotateLeft` / `rotateUp`）。已做双名兼容，两个都找不到时回退原生左键旋转并在控制台告警——此时倾斜仍能显示，但拖动方向不再跟随画面倾斜。升级 Three 后若改名，需同步改这一处。
+- 倾斜拖动时**俯仰会随之变化**：左键拖动在倾斜坐标系里做，画面上看到的倾角可能偏离设定值 3–4°（设定参数本身不漂，撤销/持久化读到的仍是滑块的度数）。
 
 ## 使用
 

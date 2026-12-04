@@ -2,7 +2,7 @@ import { useProjectStore } from '../../../store/projectStore';
 import { useUIStore } from '../../../store/uiStore';
 import { BoardGrid } from '../components/BoardGrid';
 import { useTranslation } from '../../../i18n/useTranslation';
-import { useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
 const EMPTY_SHOTS: any[] = [];
@@ -17,6 +17,28 @@ export function BoardView() {
   const activeShotId = useUIStore((state) => state.activeShotId);
   const setActiveShot = useUIStore((state) => state.setActiveShot);
   const setViewMode = useUIStore((state) => state.setViewMode);
+
+  // 分镜列表撤销 / 重做（捕获级；只在 board 视图生效，避免与 3D / 标注画布抢键）
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const key = (e.key || '').toLowerCase();
+      if (key !== 'z' && key !== 'y') return;
+      if (useUIStore.getState().viewMode !== 'board') return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable) return;
+      }
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const store = useProjectStore.getState();
+      if (key === 'y' || (key === 'z' && e.shiftKey)) store.redoShots();
+      else store.undoShots();
+    };
+    window.addEventListener('keydown', handler, true);
+    return () => window.removeEventListener('keydown', handler, true);
+  }, []);
 
   const handleShotClick = (shotId: string) => {
     setActiveShot(shotId);
