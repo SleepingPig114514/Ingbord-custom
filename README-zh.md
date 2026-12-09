@@ -1,12 +1,14 @@
 <div align="center">
 
+> 本页是上游原版中文说明（本仓库未改动）。本仓库的定制改动见 [README.md](README.md)。
+
 # 影格 Ingbord
 
 **浏览器里的分镜和镜头表编辑器。不会画画也能用。**
 
 用 3D 人偶摆位或接入自己的生图 API 得到画面，加标注，排序，导出 Excel / PDF。
 
-[**▶ 立刻在线使用**](https://miatoo.github.io/Ingbord/) · [下载安装包](#安装方式) · [English](README.md) · **中文**
+[**▶ 立刻在线使用**](https://miatoo.github.io/Ingbord/) · [下载安装包](#安装方式) · [English](README-upstream.md) · **中文**
 
 </div>
 
@@ -266,4 +268,4 @@ npm run build    # 产物在 dist/
 
 ---
 
-[English README →](README.md)
+[English README →](README-upstream.md)
